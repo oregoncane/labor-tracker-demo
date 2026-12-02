@@ -5,6 +5,8 @@
  * Self-contained (no imports beyond React) so it can ship as a standalone static site.
  */
 import { useState, type ReactNode } from "react";
+import NotificationCard from "./NotificationCard";
+import type { DemoAlert } from "./notifications";
 
 type Scenario = "normal" | "slow" | "rush";
 type ChartView = "hourly" | "cumulative";
@@ -612,6 +614,17 @@ export default function LaborDemo() {
     });
   }
 
+  // The alert the full product would push right now. Only offered when a non-default scenario
+  // pushes projected labor over target during service (the card fires it once per scenario).
+  const autoAlert: DemoAlert | null =
+    scenario !== "normal" && now > 0 && now < CLOSE && projectedLc > targetPct
+      ? {
+          title: "Labor projected at " + pct(projectedLc) + " vs " + target + "% target",
+          body: alerts[0].detail,
+          tag: "demo-" + scenario,
+        }
+      : null;
+
   const clockLabel = now >= CLOSE ? "10pm, closed" : hourName(now);
   const salesDetail = now === 0 ? "Advance the clock to reveal actuals" : "vs " + money(forecastToDate) + " forecast (" + signedPct(variancePct) + ")";
   const lcTone: Tone | undefined = salesToDate > 0 ? (actualLc > targetPct ? "warning" : "success") : undefined;
@@ -650,6 +663,7 @@ export default function LaborDemo() {
 
   const toc = [
     ["Simulate the shift", "clock"],
+    ["Alerts on your phone", "notifications"],
     ["Shift snapshot", "snapshot"],
     ["Sales versus forecast", "sales"],
     [byDollars ? "Labor cost by hour" : "Labor hours by hour", "labor"],
@@ -713,6 +727,8 @@ export default function LaborDemo() {
           </label>
         </div>
       </section>
+
+      <NotificationCard autoAlert={autoAlert} autoKey={scenario} card={card} btn={btn} btnPrimary={btnPrimary} />
 
       <section id="snapshot" className="scroll-mt-4" aria-labelledby="snap-h">
         <h2 id="snap-h" className="text-lg font-semibold">Shift snapshot</h2>

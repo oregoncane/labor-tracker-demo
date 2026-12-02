@@ -18,3 +18,9 @@ npm run dev
 ```
 
 Built with Vite, React, TypeScript, and Tailwind CSS. Deploy with `./scripts/deploy.sh`, which builds and publishes `dist/` to the `gh-pages` branch that GitHub Pages serves. (`scripts/deploy.yml.example` is an optional GitHub Actions equivalent.)
+
+## Install it and try an alert
+
+The demo is an installable PWA (`public/manifest.webmanifest`, `public/sw.js`, icons in `public/icons/`). Chrome and Edge offer an Install button, and on iPhone use **Share, Add to Home Screen** (iOS 16.4+ is required for notifications, and only from the Home Screen app).
+
+The **Send test notification** button asks for permission and shows a realistic labor alert through the service worker (`registration.showNotification`). Once permission is granted, choosing the **Slow night** scenario sends one automatic alert per scenario. This is all local to the browser; there is no push server. The full product's server-sent push is in the private food-cost-tracker repo.
