@@ -1,6 +1,9 @@
-import LaborDemo from "./LaborDemo";
+import { useState } from "react";
+import LaborDemo, { type ForecastDrive } from "./LaborDemo";
+import SalesForecast from "./SalesForecast";
 
 export default function App() {
+  const [drive, setDrive] = useState<ForecastDrive | null>(null);
   return (
     <div className="flex min-h-screen flex-col">
       <header className="border-b border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
@@ -29,10 +32,17 @@ export default function App() {
             Know if labor is on track while there&apos;s still time to act.
           </h1>
           <p className="mt-4 max-w-2xl text-base text-zinc-600 sm:text-lg dark:text-zinc-400">
-            Real-time sales versus projected labor for independent restaurants. Step through a dinner service, send a server home or call someone in, and watch labor cost, hours and overtime update. Everything below is interactive and uses sample data from a made-up bistro.
+            Real-time sales versus projected labor for independent restaurants. Step through a dinner service, send a server home or call someone in, and watch labor cost, hours and overtime update. Everything below is interactive and uses sample data from a made-up bistro. New: a sales forecast built from your past sales and OpenTable or ProHost reservations feeds the projection.
+          </p>
+          <p className="mt-4 flex flex-wrap gap-x-5 gap-y-1 text-sm font-medium">
+            <a href="#sales-forecast" className="text-emerald-700 hover:underline dark:text-emerald-400">Sales forecast &darr;</a>
+            <a href="#labor-demo" className="text-emerald-700 hover:underline dark:text-emerald-400">Labor demo &darr;</a>
           </p>
         </section>
-        <LaborDemo />
+        <SalesForecast onDrive={setDrive} />
+        <div id="labor-demo" className="scroll-mt-4">
+          <LaborDemo drive={drive} />
+        </div>
       </main>
 
       <footer className="border-t border-zinc-200 py-5 text-center text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">

@@ -24,3 +24,7 @@ Built with Vite, React, TypeScript, and Tailwind CSS. Deploy with `./scripts/dep
 The demo is an installable PWA (`public/manifest.webmanifest`, `public/sw.js`, icons in `public/icons/`). Chrome and Edge offer an Install button, and on iPhone use **Share, Add to Home Screen** (iOS 16.4+ is required for notifications, and only from the Home Screen app).
 
 The **Send test notification** button asks for permission and shows a realistic labor alert through the service worker (`registration.showNotification`). Once permission is granted, choosing the **Slow night** scenario sends one automatic alert per scenario. This is all local to the browser; there is no push server. The full product's server-sent push is in the private food-cost-tracker repo.
+
+## Sales forecast section
+
+`src/SalesForecast.tsx` runs the same forecast engine as the private app (`src/lib/forecast.ts`, copied from `food-cost-tracker/lib`) entirely in the browser: generated sample data (3 years, about $5M/yr casual dining, clearly labeled), a 14-day history-vs-forecast chart, tonight's hourly forecast, the factors behind each day, a back-test, and client-side CSV upload (sales: generic/Square/Toast-style; reservations: OpenTable/ProHost/generic) with a column-mapping step and downloadable templates. Files are parsed locally and never uploaded. The "Use this forecast in the labor demo" toggle scales the sample night and its hourly shape from the forecast.

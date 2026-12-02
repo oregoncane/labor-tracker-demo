@@ -4,7 +4,7 @@
  * Interactive labor tracker demo. Sample data only; runs entirely in the browser.
  * Self-contained (no imports beyond React) so it can ship as a standalone static site.
  */
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import NotificationCard from "./NotificationCard";
 import type { DemoAlert } from "./notifications";
 
@@ -20,7 +20,7 @@ type GroupTotals = { toDate: number; schedToDate: number; eod: number; schedEod:
 type Alert = { title: string; detail: string; meta: string; tone: Tone };
 type Cell = string | { text: string; tone?: Tone } | ReactNode;
 
-const HOURS: Hour[] = [
+const BASE_HOURS: Hour[] = [
   { label: "11am", forecast: 420, actual: 390 },
   { label: "12pm", forecast: 890, actual: 820 },
   { label: "1pm", forecast: 760, actual: 710 },
@@ -34,7 +34,21 @@ const HOURS: Hour[] = [
   { label: "9pm", forecast: 560, actual: 540 },
 ];
 
-const CLOSE = HOURS.length;
+const CLOSE = BASE_HOURS.length;
+
+const BASE_TOTAL = BASE_HOURS.reduce((t, h) => t + h.forecast, 0);
+
+/** What the sales forecast asks the demo to use: a multiplier on the sample night and the hourly shape (11 shares). */
+export type ForecastDrive = { ratio: number; shares: number[]; note: string };
+
+function applyDrive(drive: ForecastDrive | null | undefined): Hour[] {
+  if (!drive) return BASE_HOURS;
+  const total = drive.shares.reduce((a, b) => a + b, 0) || 1;
+  return BASE_HOURS.map((h, i) => {
+    const forecast = Math.round((BASE_TOTAL * drive.ratio * drive.shares[i]) / total);
+    return { label: h.label, forecast, actual: Math.round((h.actual / h.forecast) * forecast) };
+  });
+}
 const START_NOW = 7;
 
 const STAFF: Staff[] = [
@@ -74,8 +88,8 @@ const hoursLabel = (n: number) => {
   return (rounded < 0 ? "-" : "") + num + (abs === 1 ? " hr" : " hrs");
 };
 const signedHours = (n: number) => (n > 0 ? "+" : "") + hoursLabel(n);
-const hourName = (i: number) => (i >= CLOSE ? "10pm" : HOURS[i].label);
-const shiftLabel = (s: Staff) => (s.onCall ? "On call" : HOURS[s.start].label + "\u2013" + hourName(s.end));
+const hourName = (i: number) => (i >= CLOSE ? "10pm" : BASE_HOURS[i].label);
+const shiftLabel = (s: Staff) => (s.onCall ? "On call" : BASE_HOURS[s.start].label + "\u2013" + hourName(s.end));
 const groupOf = (s: Staff): RoleGroupId => (s.id === "mgr" ? "mgmt" : FOH.has(s.id) ? "foh" : "boh");
 const emptyGroups = (): Record<RoleGroupId, GroupTotals> => ({
   foh: { toDate: 0, schedToDate: 0, eod: 0, schedEod: 0 },
@@ -84,26 +98,26 @@ const emptyGroups = (): Record<RoleGroupId, GroupTotals> => ({
 });
 
 /* ---------- styling ---------- */
-const card = "rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm sm:p-5 dark:border-zinc-800 dark:bg-zinc-900";
-const btn =
+export const card = "rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm sm:p-5 dark:border-zinc-800 dark:bg-zinc-900";
+export const btn =
   "inline-flex items-center justify-center rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm font-medium text-zinc-800 transition hover:bg-zinc-50 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700";
-const btnSm = "inline-flex items-center justify-center rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 transition hover:bg-zinc-50 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-emerald-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700";
-const btnPrimary =
+export const btnSm = "inline-flex items-center justify-center rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 transition hover:bg-zinc-50 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-emerald-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700";
+export const btnPrimary =
   "inline-flex items-center justify-center rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600";
-const field =
+export const field =
   "w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus-visible:outline-2 focus-visible:outline-emerald-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100";
-const toneBadge: Record<Tone, string> = {
+export const toneBadge: Record<Tone, string> = {
   success: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300",
   warning: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300",
   danger: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300",
 };
-const toneText: Record<Tone, string> = {
+export const toneText: Record<Tone, string> = {
   success: "text-emerald-600 dark:text-emerald-400",
   warning: "text-amber-600 dark:text-amber-400",
   danger: "text-red-600 dark:text-red-400",
 };
 
-function Segmented<T extends string>({
+export function Segmented<T extends string>({
   options,
   value,
   onChange,
@@ -134,7 +148,7 @@ function Segmented<T extends string>({
   );
 }
 
-function Metric({ label, value, detail, tone }: { label: string; value: string; detail?: string; tone?: Tone }) {
+export function Metric({ label, value, detail, tone }: { label: string; value: string; detail?: string; tone?: Tone }) {
   return (
     <div className={card}>
       <div className="text-sm text-zinc-500 dark:text-zinc-400">{label}</div>
@@ -144,7 +158,7 @@ function Metric({ label, value, detail, tone }: { label: string; value: string; 
   );
 }
 
-function DataTable({ columns, align, rows, minWidth }: { columns: string[]; align?: ("start" | "end")[]; rows: Cell[][]; minWidth: string }) {
+export function DataTable({ columns, align, rows, minWidth }: { columns: string[]; align?: ("start" | "end")[]; rows: Cell[][]; minWidth: string }) {
   const a = (i: number) => (align?.[i] === "end" || (!align && i > 0) ? "text-right" : "text-left");
   return (
     <div className="mt-3 overflow-x-auto">
@@ -181,7 +195,7 @@ function DataTable({ columns, align, rows, minWidth }: { columns: string[]; alig
   );
 }
 
-function Legend({ items }: { items: { label: string; color: string; dashed?: boolean }[] }) {
+export function Legend({ items }: { items: { label: string; color: string; dashed?: boolean }[] }) {
   return (
     <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-600 dark:text-zinc-400">
       {items.map((i) => (
@@ -278,13 +292,13 @@ function LineChartSvg({
         {actual.map((v, i) =>
           Number.isNaN(v) ? null : (
             <circle key={i} cx={xAt(i)} cy={yAt(v)} r="3.5" fill="#059669">
-              <title>{`${HOURS[i].label} actual: ${format(v)}`}</title>
+              <title>{`${BASE_HOURS[i].label} actual: ${format(v)}`}</title>
             </circle>
           ),
         )}
         {forecast.map((v, i) => (
           <circle key={`f${i}`} cx={xAt(i)} cy={yAt(v)} r="6" fill="transparent">
-            <title>{`${HOURS[i].label} forecast: ${format(v)}`}</title>
+            <title>{`${BASE_HOURS[i].label} forecast: ${format(v)}`}</title>
           </circle>
         ))}
       </svg>
@@ -342,7 +356,8 @@ function ColumnChartSvg({
   );
 }
 
-export default function LaborDemo() {
+export default function LaborDemo({ drive }: { drive?: ForecastDrive | null }) {
+  const HOURS = useMemo(() => applyDrive(drive), [drive]);
   const [now, setNow] = useState(START_NOW);
   const [scenario, setScenario] = useState<Scenario>("normal");
   const [target, setTarget] = useState("30");
@@ -679,6 +694,12 @@ export default function LaborDemo() {
 
   return (
     <div className="space-y-6 pb-20 sm:space-y-8">
+      {drive && (
+        <div role="status" className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+          <strong className="font-semibold">Projected sales are coming from the sales forecast.</strong> {drive.note}{" "}
+          <a href="#sales-forecast" className="font-medium underline">Change it</a>
+        </div>
+      )}
       <nav aria-label="On this page" className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
         {toc.map(([l, id]) => (
           <a key={id} href={`#${id}`} className="text-emerald-700 hover:underline dark:text-emerald-400">
