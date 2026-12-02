@@ -432,9 +432,9 @@ function UploadPanel({ pending, setPending, onApply, busy, message }: { pending:
 
 /* ---------- section ---------- */
 
-export default function SalesForecast({ onDrive }: { onDrive: (d: ForecastDrive | null) => void }) {
+export default function SalesForecast({ onDrive, onForecasts }: { onDrive: (d: ForecastDrive | null) => void; onForecasts?: (f: Forecast[] | null) => void }) {
   const today = useMemo(() => localIso(), []);
-  const sample = useMemo(() => generateSampleData({ today }), [today]);
+  const sample = useMemo(() => generateSampleData({ today, annualSales: 4_200_000 }), [today]);
   const [data, setData] = useState<Dataset>(() => ({ history: sample.history, reservations: sample.reservations, events: sample.events, salesSource: "sample", reservationSource: "sample" }));
   const result = useMemo(() => compute(data, today), [data, today]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -446,6 +446,12 @@ export default function SalesForecast({ onDrive }: { onDrive: (d: ForecastDrive 
   const isSample = data.salesSource === "sample";
   const sel = result ? (result.forecasts.find((f) => f.date === selected) ?? result.forecasts[0]) : null;
   const tonight = result?.forecasts[0] ?? null;
+
+  // Share the forecasts (sample or from the uploaded history) with the schedule section.
+  const forecastList = result?.forecasts ?? null;
+  useEffect(() => {
+    onForecasts?.(forecastList);
+  }, [forecastList, onForecasts]);
 
   // Push (or clear) the forecast that drives the labor demo.
   useEffect(() => {

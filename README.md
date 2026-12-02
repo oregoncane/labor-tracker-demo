@@ -27,4 +27,30 @@ The **Send test notification** button asks for permission and shows a realistic 
 
 ## Sales forecast section
 
-`src/SalesForecast.tsx` runs the same forecast engine as the private app (`src/lib/forecast.ts`, copied from `food-cost-tracker/lib`) entirely in the browser: generated sample data (3 years, about $5M/yr casual dining, clearly labeled), a 14-day history-vs-forecast chart, tonight's hourly forecast, the factors behind each day, a back-test, and client-side CSV upload (sales: generic/Square/Toast-style; reservations: OpenTable/ProHost/generic) with a column-mapping step and downloadable templates. Files are parsed locally and never uploaded. The "Use this forecast in the labor demo" toggle scales the sample night and its hourly shape from the forecast.
+`src/SalesForecast.tsx` runs the same forecast engine as the private app (`src/lib/forecast.ts`, copied from `food-cost-tracker/lib`) entirely in the browser: generated sample data (3 years, about $4.2M/yr casual dining, clearly labeled), a 14-day history-vs-forecast chart, tonight's hourly forecast, the factors behind each day, a back-test, and client-side CSV upload (sales: generic/Square/Toast-style; reservations: OpenTable/ProHost/generic) with a column-mapping step and downloadable templates. Files are parsed locally and never uploaded. The "Use this forecast in the labor demo" toggle scales the sample night and its hourly shape from the forecast.
+
+## Weekly schedule section
+
+`src/Schedule.tsx` runs the private app's schedule code (`src/lib/schedule.ts`, `schedule-import.ts`, `schedule-plan.ts`, copied from `food-cost-tracker/lib`) in the browser. It starts with a clearly labeled **sample schedule** for this week and next (invented names, staffing shaped from the sample forecast, a planted double-cover afternoon, a short Saturday rush and one person at 45 hours). You can upload your own CSV instead (nothing leaves the browser). It shows:
+
+- a week grid by person, grouped FOH / BOH / Management, with hours and labor $ per day;
+- scheduled labor vs forecast sales (labor %, against a target you can change);
+- an hour-by-hour staffing chart for any day, with over- and under-staffed hours flagged and plain-language suggestions;
+- an overtime watch list.
+
+"Use this day in the labor demo" feeds that day's schedule and forecast sales into the shift simulation above (`staffDrive` in `LaborDemo.tsx`). Otherwise the demo's built-in staff are used.
+
+Because the sample schedule has to fit the sample forecast, `SalesForecast` now generates sample data at **about $4.2M/yr** (it was $5M).
+
+### Upload formats and how sure we are
+
+Column layouts for these were taken from vendor documentation and help pages, **not verified against real exports**. Every upload shows a preview and a column-mapping step, so a layout we got wrong is fixable by hand.
+
+| Format | Confidence |
+| --- | --- |
+| Generic template (download it from the page) | certain |
+| When I Work (Shifts report) | medium |
+| HotSchedules | medium-low (timestamps with "Z" may be UTC or local; there is a toggle) |
+| 7shifts | low |
+| Homebase | low |
+| Square Team / Shifts | low (Square exports timecards, not schedules) |

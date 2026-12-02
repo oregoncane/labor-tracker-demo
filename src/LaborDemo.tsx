@@ -11,10 +11,10 @@ import type { DemoAlert } from "./notifications";
 type Scenario = "normal" | "slow" | "rush";
 type ChartView = "hourly" | "cumulative";
 type LaborUnit = "dollars" | "hours";
-type RoleGroupId = "foh" | "boh" | "mgmt";
+export type RoleGroupId = "foh" | "boh" | "mgmt";
 type Tone = "success" | "warning" | "danger";
 type Hour = { label: string; forecast: number; actual: number };
-type Staff = { id: string; role: string; wage: number; start: number; end: number; onCall?: boolean };
+export type Staff = { id: string; role: string; wage: number; start: number; end: number; onCall?: boolean; group?: RoleGroupId };
 type AdjMap = Record<string, number>;
 type GroupTotals = { toDate: number; schedToDate: number; eod: number; schedEod: number };
 type Alert = { title: string; detail: string; meta: string; tone: Tone };
@@ -39,19 +39,29 @@ const CLOSE = BASE_HOURS.length;
 const BASE_TOTAL = BASE_HOURS.reduce((t, h) => t + h.forecast, 0);
 
 /** What the sales forecast asks the demo to use: a multiplier on the sample night and the hourly shape (11 shares). */
-export type ForecastDrive = { ratio: number; shares: number[]; note: string };
+export type ForecastDrive = {
+  ratio: number;
+  shares: number[];
+  note: string;
+  /** When set, the night's total sales are this many dollars (ratio is ignored): used when a schedule sets the night. */
+  absoluteTotal?: number;
+};
+
+/** An uploaded or sample schedule's staff for one night, plus the forecast sales for that night. */
+export type StaffDrive = { staff: Staff[]; key: string; note: string };
 
 function applyDrive(drive: ForecastDrive | null | undefined): Hour[] {
   if (!drive) return BASE_HOURS;
   const total = drive.shares.reduce((a, b) => a + b, 0) || 1;
+  const nightTotal = drive.absoluteTotal ?? BASE_TOTAL * drive.ratio;
   return BASE_HOURS.map((h, i) => {
-    const forecast = Math.round((BASE_TOTAL * drive.ratio * drive.shares[i]) / total);
+    const forecast = Math.round((nightTotal * drive.shares[i]) / total);
     return { label: h.label, forecast, actual: Math.round((h.actual / h.forecast) * forecast) };
   });
 }
 const START_NOW = 7;
 
-const STAFF: Staff[] = [
+const DEFAULT_STAFF: Staff[] = [
   { id: "mgr", role: "Manager", wage: 42, start: 0, end: 11 },
   { id: "host", role: "Host", wage: 25, start: 0, end: 11 },
   { id: "s1", role: "Server 1", wage: 22, start: 0, end: 6 },
@@ -88,9 +98,16 @@ const hoursLabel = (n: number) => {
   return (rounded < 0 ? "-" : "") + num + (abs === 1 ? " hr" : " hrs");
 };
 const signedHours = (n: number) => (n > 0 ? "+" : "") + hoursLabel(n);
+/** A round axis maximum at or above `value` (and at least `min`), in steps of 1, 2, 2.5 or 5 times a power of ten. */
+const niceCeiling = (value: number, min: number) => {
+  if (value <= min) return min;
+  const mag = 10 ** Math.floor(Math.log10(value));
+  for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * mag >= value) return m * mag;
+  return 10 * mag;
+};
 const hourName = (i: number) => (i >= CLOSE ? "10pm" : BASE_HOURS[i].label);
 const shiftLabel = (s: Staff) => (s.onCall ? "On call" : BASE_HOURS[s.start].label + "\u2013" + hourName(s.end));
-const groupOf = (s: Staff): RoleGroupId => (s.id === "mgr" ? "mgmt" : FOH.has(s.id) ? "foh" : "boh");
+const groupOf = (s: Staff): RoleGroupId => s.group ?? (s.id === "mgr" ? "mgmt" : FOH.has(s.id) ? "foh" : "boh");
 const emptyGroups = (): Record<RoleGroupId, GroupTotals> => ({
   foh: { toDate: 0, schedToDate: 0, eod: 0, schedEod: 0 },
   boh: { toDate: 0, schedToDate: 0, eod: 0, schedEod: 0 },
@@ -356,8 +373,9 @@ function ColumnChartSvg({
   );
 }
 
-export default function LaborDemo({ drive }: { drive?: ForecastDrive | null }) {
+export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive | null; staffDrive?: StaffDrive | null }) {
   const HOURS = useMemo(() => applyDrive(drive), [drive]);
+  const STAFF = useMemo(() => staffDrive?.staff ?? DEFAULT_STAFF, [staffDrive]);
   const [now, setNow] = useState(START_NOW);
   const [scenario, setScenario] = useState<Scenario>("normal");
   const [target, setTarget] = useState("30");
@@ -467,10 +485,13 @@ export default function LaborDemo({ drive }: { drive?: ForecastDrive | null }) {
     return cum;
   });
 
-  const salesCeiling = chartView === "hourly" ? 2000 : 12000;
+  const salesCeiling = niceCeiling(
+    chartView === "hourly" ? Math.max(...HOURS.map((h) => h.forecast), ...HOURS.map((_, i) => actualSales(i))) * 1.02 : HOURS.reduce((t, h, i) => t + Math.max(h.forecast, actualSales(i)), 0) * 1.02,
+    chartView === "hourly" ? 2000 : 12000,
+  );
   const laborValuesSched = HOURS.map((_, i) => (byDollars ? laborAt(i, "sched") : staffHoursAt(i, "sched")));
   const laborValuesActual = HOURS.map((_, i) => (byDollars ? laborAt(i, "actual") : staffHoursAt(i, "actual")));
-  const laborCeiling = byDollars ? 400 : 12;
+  const laborCeiling = niceCeiling(Math.max(...laborValuesSched, ...laborValuesActual) * 1.1, byDollars ? 400 : 12);
 
   const dollarGroups = emptyGroups();
   const hourGroups = emptyGroups();
@@ -531,14 +552,14 @@ export default function LaborDemo({ drive }: { drive?: ForecastDrive | null }) {
 
   if (now > 0 && variancePct <= -0.08) {
     let best: { role: string; savings: number; hours: number; newPct: number; rank: number } | undefined;
-    const sendRank = (id: string) => (id === "host" ? 1 : FOH.has(id) ? 0 : 2);
+    const sendRank = (m: Staff) => (/host/i.test(m.role) ? 1 : groupOf(m) === "foh" ? 0 : 2);
     STAFF.forEach((s) => {
-      if (s.id === "mgr" || endOf(s) <= now) return;
+      if (groupOf(s) === "mgmt" || endOf(s) <= now) return;
       const savings = remainingCost(s);
       const hours = remainingHoursOf(s);
       if (savings <= 0 && hours <= 0) return;
       const newPct = projectedEodSales > 0 ? (projectedEodLabor - savings) / projectedEodSales : 0;
-      const rank = sendRank(s.id);
+      const rank = sendRank(s);
       if (!best || rank < best.rank || (rank === best.rank && Math.abs(newPct - targetPct) < Math.abs(best.newPct - targetPct))) {
         best = { role: s.role, savings, hours, newPct, rank };
       }
@@ -581,7 +602,7 @@ export default function LaborDemo({ drive }: { drive?: ForecastDrive | null }) {
     } else {
       alerts.push({
         title: "Under-staffed for rush",
-        detail: "Sales are running " + signedPct(variancePct) + " vs forecast. On-call staff are already on the floor. Projected labor is " + pct(projectedLc) + ".",
+        detail: "Sales are running " + signedPct(variancePct) + " vs forecast. " + (staffDrive ? "No one is marked on call in this schedule, so there is no one to call in. " : "On-call staff are already on the floor. ") + "Projected labor is " + pct(projectedLc) + ".",
         meta: signedPct(variancePct),
         tone: "warning",
       });
@@ -694,7 +715,13 @@ export default function LaborDemo({ drive }: { drive?: ForecastDrive | null }) {
 
   return (
     <div className="space-y-6 pb-20 sm:space-y-8">
-      {drive && (
+      {staffDrive && (
+        <div role="status" className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+          <strong className="font-semibold">Staff and sales are coming from the schedule.</strong> {staffDrive.note}{" "}
+          <a href="#schedule" className="font-medium underline">Change it</a>
+        </div>
+      )}
+      {drive && !staffDrive && (
         <div role="status" className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
           <strong className="font-semibold">Projected sales are coming from the sales forecast.</strong> {drive.note}{" "}
           <a href="#sales-forecast" className="font-medium underline">Change it</a>
