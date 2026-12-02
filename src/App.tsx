@@ -2,6 +2,7 @@ import { useState } from "react";
 import LaborDemo, { type ForecastDrive } from "./LaborDemo";
 import Schedule, { type ScheduleDrive } from "./Schedule";
 import SalesForecast from "./SalesForecast";
+import Integrations from "./Integrations";
 import type { Forecast } from "./lib/forecast";
 
 export default function App() {
@@ -44,6 +45,7 @@ export default function App() {
             <a href="#sales-forecast" className="text-emerald-700 hover:underline dark:text-emerald-400">Sales forecast &darr;</a>
             <a href="#schedule" className="text-emerald-700 hover:underline dark:text-emerald-400">Weekly schedule &darr;</a>
             <a href="#labor-demo" className="text-emerald-700 hover:underline dark:text-emerald-400">Labor demo &darr;</a>
+            <a href="#integrations" className="text-emerald-700 hover:underline dark:text-emerald-400">POS integrations &darr;</a>
           </p>
         </section>
         <SalesForecast onDrive={setDrive} onForecasts={setForecasts} />
@@ -51,6 +53,7 @@ export default function App() {
         <div id="labor-demo" className="scroll-mt-4">
           <LaborDemo key={scheduleDrive?.staffDrive?.key ?? "default"} drive={effectiveDrive} staffDrive={scheduleDrive?.staffDrive ?? null} />
         </div>
+        <Integrations />
       </main>
 
       <footer className="border-t border-zinc-200 py-5 text-center text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
