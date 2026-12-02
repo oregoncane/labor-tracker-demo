@@ -1,0 +1,50 @@
+import LaborDemo from "./LaborDemo";
+
+export default function App() {
+  return (
+    <div className="flex min-h-screen flex-col">
+      <header className="border-b border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-2.5">
+            <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" className="h-7 w-7" />
+            <span className="text-lg font-semibold tracking-tight">Labor Tracker</span>
+          </div>
+          <div className="flex items-center gap-3">
+            <a
+              href="https://oregoncane.github.io/food-cost-demo/"
+              className="hidden text-sm font-medium text-emerald-700 hover:underline sm:inline dark:text-emerald-400"
+            >
+              Food Cost Tracker demo &rarr;
+            </a>
+            <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+              Live demo
+            </span>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-6 sm:py-12">
+        <section className="mb-8 sm:mb-10">
+          <h1 className="max-w-3xl text-3xl font-bold tracking-tight sm:text-5xl">
+            Know if labor is on track while there&apos;s still time to act.
+          </h1>
+          <p className="mt-4 max-w-2xl text-base text-zinc-600 sm:text-lg dark:text-zinc-400">
+            Real-time sales versus projected labor for independent restaurants. Step through a dinner service, send a server home or call someone in, and watch labor cost, hours and overtime update. Everything below is interactive and uses sample data from a made-up bistro.
+          </p>
+        </section>
+        <LaborDemo />
+      </main>
+
+      <footer className="border-t border-zinc-200 py-5 text-center text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+        <p>Demo with sample data. Nothing here is saved or sent anywhere.</p>
+        <p className="mt-1">
+          Also try the{" "}
+          <a href="https://oregoncane.github.io/food-cost-demo/" className="font-medium text-emerald-700 hover:underline dark:text-emerald-400">
+            Food Cost Tracker demo
+          </a>
+          .
+        </p>
+      </footer>
+    </div>
+  );
+}

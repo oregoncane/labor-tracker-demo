@@ -1,0 +1,9 @@
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
+
+// Served from https://oregoncane.github.io/labor-tracker-demo/
+export default defineConfig({
+  base: "/labor-tracker-demo/",
+  plugins: [react(), tailwindcss()],
+});
