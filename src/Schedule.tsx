@@ -424,7 +424,10 @@ function UploadPanel({ pending, setPending, onApply, message, onSample }: { pend
 
 export type ScheduleDrive = { staffDrive: StaffDrive | null; drive: ForecastDrive | null };
 
-export default function Schedule({ forecasts, onDrive }: { forecasts: Forecast[] | null; onDrive: (d: ScheduleDrive | null) => void }) {
+/** A schedule handed over by the Schedule Builder, as the CSV it would download (so it goes through the same import). */
+export type IncomingSchedule = { key: string; csv: string; label: string };
+
+export default function Schedule({ forecasts, onDrive, incoming }: { forecasts: Forecast[] | null; onDrive: (d: ScheduleDrive | null) => void; incoming?: IncomingSchedule | null }) {
   const today = useMemo(() => localIso(), []);
   const [sampleForecasts, setSampleForecasts] = useState<Forecast[] | null>(null);
   useEffect(() => {
@@ -443,6 +446,24 @@ export default function Schedule({ forecasts, onDrive }: { forecasts: Forecast[]
   const [dayPick, setDayPick] = useState<string | null>(null);
   const [target, setTarget] = useState("30");
   const [useInDemo, setUseInDemo] = useState(false);
+
+  // "Send to schedule" from the builder: parse its CSV exactly like an uploaded file.
+  const [banner, setBanner] = useState<string | null>(null);
+  useEffect(() => {
+    if (!incoming) return;
+    const parse = parsePending(incoming.csv, {}, "auto", true);
+    if (parse.needsMapping || parse.rows.length === 0) {
+      setBanner("The builder's schedule could not be read.");
+      return;
+    }
+    const l = toLoaded(parse, incoming.label);
+    setUploaded(l);
+    setPending(null);
+    setWeekPick(parse.weeks[0] ?? null);
+    setDayPick(null);
+    setMessage(null);
+    setBanner(`Loaded ${l.shifts.length} shifts for ${l.people} people from ${incoming.label}. It went through the same CSV import as an uploaded file.`);
+  }, [incoming]);
 
   const loaded = uploaded ?? sample;
   const shifts = useMemo(() => loaded?.shifts ?? [], [loaded]);
@@ -535,10 +556,12 @@ export default function Schedule({ forecasts, onDrive }: { forecasts: Forecast[]
     setUploaded(l);
     setWeekPick(null);
     setDayPick(null);
+    setBanner(null);
     setMessage(`Using ${pending.fileName}: ${l.shifts.length} shifts for ${l.people} people. Your file stayed in this browser.`);
     setPending(null);
   }
   function reset() {
+    setBanner(null);
     setUploaded(null);
     setPending(null);
     setWeekPick(null);
@@ -587,6 +610,13 @@ export default function Schedule({ forecasts, onDrive }: { forecasts: Forecast[]
           Everything runs in your browser; files you pick are not uploaded anywhere.
         </p>
       </div>
+
+      {banner && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200">
+          <span>{banner}</span>
+          <button className={btnSm} onClick={reset}>Back to the sample schedule</button>
+        </div>
+      )}
 
       {!loaded || weekShifts.length === 0 ? (
         <div className={card}>{loaded ? "No shifts in this week." : "Loading the sample schedule..."}</div>

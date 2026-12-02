@@ -1,6 +1,7 @@
 import { useState } from "react";
 import LaborDemo, { type ForecastDrive } from "./LaborDemo";
-import Schedule, { type ScheduleDrive } from "./Schedule";
+import Schedule, { type IncomingSchedule, type ScheduleDrive } from "./Schedule";
+import ScheduleBuilder from "./ScheduleBuilder";
 import SalesForecast from "./SalesForecast";
 import Integrations from "./Integrations";
 import type { Forecast } from "./lib/forecast";
@@ -9,6 +10,7 @@ export default function App() {
   const [drive, setDrive] = useState<ForecastDrive | null>(null);
   const [forecasts, setForecasts] = useState<Forecast[] | null>(null);
   const [scheduleDrive, setScheduleDrive] = useState<ScheduleDrive | null>(null);
+  const [incoming, setIncoming] = useState<IncomingSchedule | null>(null);
   // A schedule that drives the night also sets its sales (the forecast for that day), so it wins over the plain forecast toggle.
   const effectiveDrive = scheduleDrive?.staffDrive ? (scheduleDrive.drive ?? null) : drive;
   return (
@@ -39,17 +41,19 @@ export default function App() {
             Know if labor is on track while there&apos;s still time to act.
           </h1>
           <p className="mt-4 max-w-2xl text-base text-zinc-600 sm:text-lg dark:text-zinc-400">
-            Real-time sales versus projected labor for independent restaurants. Step through a dinner service, send a server home or call someone in, and watch labor cost, hours and overtime update. Everything below is interactive and uses sample data from a made-up bistro. A sales forecast built from your past sales and OpenTable or ProHost reservations feeds the projection, and your weekly schedule is priced against it before the week starts.
+            Real-time sales versus projected labor for independent restaurants. Step through a dinner service, send a server home or call someone in, and watch labor cost, hours and overtime update. Everything below is interactive and uses sample data from a made-up bistro. A sales forecast built from your past sales and OpenTable or ProHost reservations feeds the projection, the schedule builder turns projected sales into recommended shifts by position, and your weekly schedule is priced against it before the week starts.
           </p>
           <p className="mt-4 flex flex-wrap gap-x-5 gap-y-1 text-sm font-medium">
             <a href="#sales-forecast" className="text-emerald-700 hover:underline dark:text-emerald-400">Sales forecast &darr;</a>
+            <a href="#schedule-builder" className="text-emerald-700 hover:underline dark:text-emerald-400">Schedule builder &darr;</a>
             <a href="#schedule" className="text-emerald-700 hover:underline dark:text-emerald-400">Weekly schedule &darr;</a>
             <a href="#labor-demo" className="text-emerald-700 hover:underline dark:text-emerald-400">Labor demo &darr;</a>
             <a href="#integrations" className="text-emerald-700 hover:underline dark:text-emerald-400">POS integrations &darr;</a>
           </p>
         </section>
         <SalesForecast onDrive={setDrive} onForecasts={setForecasts} />
-        <Schedule forecasts={forecasts} onDrive={setScheduleDrive} />
+        <ScheduleBuilder onSend={(csv, label) => setIncoming({ key: String(Date.now()), csv, label })} />
+        <Schedule forecasts={forecasts} onDrive={setScheduleDrive} incoming={incoming} />
         <div id="labor-demo" className="scroll-mt-4">
           <LaborDemo key={scheduleDrive?.staffDrive?.key ?? "default"} drive={effectiveDrive} staffDrive={scheduleDrive?.staffDrive ?? null} />
         </div>
