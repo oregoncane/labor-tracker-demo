@@ -34,6 +34,12 @@ export default function App() {
             >
               Churrasco Meat Cost demo &rarr;
             </a>
+            <a
+              href="https://oregoncane.github.io/churrasco-labor-tracker-demo/"
+              className="hidden text-sm font-medium text-emerald-700 hover:underline lg:inline dark:text-emerald-400"
+            >
+              Churrasco Labor demo &rarr;
+            </a>
             <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-950 dark:text-amber-300">
               Live demo
             </span>
@@ -76,6 +82,10 @@ export default function App() {
           ,{" "}
           <a href="https://oregoncane.github.io/churrasco-meat-cost-demo/" className="font-medium text-emerald-700 hover:underline dark:text-emerald-400">
             Churrasco Meat Cost demo
+          </a>
+          ,{" "}
+          <a href="https://oregoncane.github.io/churrasco-labor-tracker-demo/" className="font-medium text-emerald-700 hover:underline dark:text-emerald-400">
+            Churrasco Labor Tracker demo
           </a>
           .
         </p>

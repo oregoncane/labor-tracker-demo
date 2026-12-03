@@ -4,9 +4,10 @@
  * Interactive labor tracker demo. Sample data only; runs entirely in the browser.
  * Self-contained (no imports beyond React) so it can ship as a standalone static site.
  */
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import NotificationCard from "./NotificationCard";
 import type { DemoAlert } from "./notifications";
+import { buildPeriods, shiftCost, summaryUrl, type ShiftSnapshot, type SnapshotAction, type SnapshotFlag } from "./lib/shift-summary";
 
 type Scenario = "normal" | "slow" | "rush";
 type ChartView = "hourly" | "cumulative";
@@ -383,6 +384,9 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
   const [laborUnit, setLaborUnit] = useState<LaborUnit>("dollars");
   const [starts, setStarts] = useState<AdjMap>({});
   const [ends, setEnds] = useState<AdjMap>({});
+  // What the manager did and what the alerts said, for the shift summary.
+  const [actions, setActions] = useState<SnapshotAction[]>([]);
+  const [flags, setFlags] = useState<SnapshotFlag[]>([]);
 
   const targetPct = Number(target) / 100;
   const scale = SCALES[scenario];
@@ -519,16 +523,26 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
   const signedUnit = (n: number) => (byDollars ? signedMoney(n) : signedHours(n));
   const savePhrase = (hrs: number, dollars: number) => hoursLabel(hrs) + " / " + money(dollars);
 
-  const sendHome = (id: string) => setEnds((p) => ({ ...p, [id]: now }));
+  const sendHome = (id: string) => {
+    setEnds((p) => ({ ...p, [id]: now }));
+    setActions((a) => [...a, { hour: now, kind: "send-home", shiftId: id }]);
+  };
   const callIn = (id: string) => {
     setStarts((p) => ({ ...p, [id]: now }));
     setEnds((p) => ({ ...p, [id]: CLOSE }));
+    setActions((a) => [...a, { hour: now, kind: "call-in", shiftId: id }]);
+  };
+  const changeScenario = (v: Scenario) => {
+    setScenario(v);
+    setFlags([]); // a new scenario rewrites the night's actuals, so earlier alerts no longer apply
   };
   const resetAll = () => {
     setNow(START_NOW);
     setScenario("normal");
     setStarts({});
     setEnds({});
+    setActions([]);
+    setFlags([]);
     setTarget("30");
     setChartView("hourly");
   };
@@ -650,6 +664,73 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
     });
   }
 
+  // Log what the alerts flagged at each hour the manager looked at (deduped), for the shift summary.
+  const flagKey = alerts.filter((a) => a.tone !== "success").map((a) => a.title).join("|");
+  useEffect(() => {
+    if (now <= 0 || now > CLOSE) return;
+    const fresh = alerts.filter((a) => a.tone !== "success").map((a) => ({ hour: now, title: a.title, detail: a.detail, tone: a.tone }));
+    if (!fresh.length) return;
+    setFlags((prev) => {
+      const add = fresh.filter((f) => !prev.some((p) => p.hour === f.hour && p.title === f.title));
+      return add.length ? [...prev, ...add] : prev;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [now, scenario, flagKey]);
+
+  const SCENARIO_LABEL: Record<Scenario, string> = { normal: "Normal night", slow: "Slow night (-25%)", rush: "Rush (+30%)" };
+  const openSummary = () => {
+    const d = new Date();
+    const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const snap: ShiftSnapshot = {
+      v: 1,
+      kind: "restaurant",
+      restaurant: "Sample Bistro",
+      date,
+      dayLabel: d.toLocaleDateString("en-US", { weekday: "long" }),
+      now,
+      hours: HOURS.map((h, i) => ({ label: h.label, forecastSales: h.forecast, actualSales: i < now ? actualSales(i) : null })),
+      closeLabel: "10pm",
+      departments: ROLE_GROUPS.map((g) => ({ id: g.id, label: g.label })),
+      shifts: STAFF.map((st) => ({
+        id: st.id,
+        name: st.role,
+        role: st.role.replace(/\s*\d+$/, ""),
+        dept: groupOf(st),
+        wage: st.wage,
+        start: st.start,
+        end: st.end,
+        ...(st.onCall ? { onCall: true } : {}),
+        ...(groupOf(st) === "mgmt" ? { mgmt: true } : {}),
+      })),
+      actions,
+      flags,
+      targetPct,
+      scenario: SCENARIO_LABEL[scenario],
+    };
+    // Week and month to date: other days are sample history built from tonight's forecast and schedule,
+    // scaled by a typical weekday pattern (Mon..Sun), with a small sample actual-vs-forecast swing.
+    const DOW = [0.7, 0.75, 0.8, 0.9, 1.2, 1.3, 1.05];
+    const todayWd = (d.getDay() + 6) % 7;
+    const nightForecast = HOURS.reduce((a, h) => a + h.forecast, 0);
+    const working = STAFF.filter((st) => !st.onCall);
+    const mgrCost = working.filter((st) => groupOf(st) === "mgmt").reduce((a, st) => a + shiftCost(st), 0);
+    const hourlyCost = working.filter((st) => groupOf(st) !== "mgmt").reduce((a, st) => a + shiftCost(st), 0);
+    snap.periods = buildPeriods(date, (iso, wd) => {
+      const k = DOW[wd] / DOW[todayWd];
+      const swing = 0.9 + ((Number(iso.slice(8, 10)) * 37) % 17) / 100;
+      const hourly = hourlyCost * (0.6 + 0.4 * k);
+      const training = wd === 1 ? 6 * 18 : 0; // a trainee server shadows on Tuesdays
+      return {
+        forecastSales: nightForecast * k,
+        actualSales: nightForecast * k * swing,
+        labor: { hourly: hourly * (1 + (swing - 1) * 0.3), manager: mgrCost, training },
+        schedLabor: { hourly, manager: mgrCost, training },
+      };
+    });
+    snap.laborBudget = { mode: "pct", pct: targetPct };
+    window.open(summaryUrl(window.location.href, snap), "_blank", "noopener");
+  };
+
   // The alert the full product would push right now. Only offered when a non-default scenario
   // pushes projected labor over target during service (the card fires it once per scenario).
   const autoAlert: DemoAlert | null =
@@ -754,6 +835,12 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
           <button className={btn} disabled={now >= CLOSE} onClick={() => setNow(CLOSE)}>Jump to close</button>
           <button className={btn} onClick={resetAll}>Reset demo</button>
         </div>
+        <div className="mt-4 flex flex-wrap items-center gap-3 rounded-xl bg-emerald-50 p-3 dark:bg-emerald-950/40">
+          <button className={btnPrimary} onClick={openSummary}>Shift summary</button>
+          <span className="text-sm text-emerald-900 dark:text-emerald-200">
+            One page on labor vs schedule, sales vs forecast and how you reacted ({actions.length} {actions.length === 1 ? "action" : "actions"} so far). Opens in a new tab with a link you can share.
+          </span>
+        </div>
         <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-[1fr_12rem] sm:items-end">
           <Segmented<Scenario>
             label="Sales scenario"
@@ -763,7 +850,7 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
               { value: "rush", label: "Rush +30%" },
             ]}
             value={scenario}
-            onChange={setScenario}
+            onChange={changeScenario}
           />
           <label className="text-sm">
             <span className={fieldLabel}>Target labor cost</span>

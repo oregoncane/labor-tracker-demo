@@ -6,7 +6,9 @@ labor hours, and watch sales versus projected labor update.
 
 **Live demo:** https://oregoncane.github.io/labor-tracker-demo/
 
-Companion demo: [Food Cost Tracker](https://oregoncane.github.io/food-cost-demo/).
+Companion demos: [Food Cost Tracker](https://oregoncane.github.io/food-cost-demo/), [Churrasco Meat Cost](https://oregoncane.github.io/churrasco-meat-cost-demo/), [Churrasco Labor Tracker](https://oregoncane.github.io/churrasco-labor-tracker-demo/).
+
+**Shift summary:** the "Shift summary" button opens a one-page synopsis in a new tab: labor vs schedule by department, sales vs forecast, labor % and SPLH, how the team reacted (send-homes, call-ins, alerts) with the outcome, week-to-date and month-to-date labor against an editable budget (hourly, manager and training lines) with sales vs forecast and pace projections, plus manager notes. Everything is compressed into the link (`#/summary/...`), so it can be copied, shared or printed to PDF from a static host.
 
 All data is sample data for a made-up bistro. Everything runs in your browser; nothing is saved or sent anywhere.
 
