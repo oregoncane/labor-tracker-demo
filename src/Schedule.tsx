@@ -3,6 +3,9 @@
  * parsed locally and never leave the page. The same schedule math and parsers as the private app
  * (src/lib/schedule*.ts are copied from food-cost-tracker/lib).
  */
+import { DEFAULT_HOURS, describeDay, serviceOn, serviceSpan } from "./lib/hours-of-service";
+import { ruleNote } from "./lib/overtime";
+import { policyOf, type LocationSettings } from "./location-settings";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { btn, btnPrimary, btnSm, card, DataTable, field, Metric, Segmented, type ForecastDrive, type RoleGroupId, type Staff, type StaffDrive } from "./LaborDemo";
 import { weekdayOf, type Forecast, type HourlyPoint } from "./lib/forecast";
@@ -81,8 +84,15 @@ function forecastFor(forecasts: Forecast[] | null, date: string): { points: Hour
   return near ? { points: near.hourly, from: near.date, exact: false, total: near.value } : null;
 }
 
-/** One person per row for the labor demo's night: shifts on `date` clipped to the demo's 11am to 10pm window. */
-export function scheduleToStaff(shifts: ScheduleShift[], date: string): Staff[] {
+/**
+ * One person per row for the labor demo's night: shifts on `date` clipped to the night's window (hours of
+ * service: `openHour` to `openHour + length`; default the demo's 11am to 10pm), with the paid hours each
+ * person already has earlier in the same workweek (for weekly overtime).
+ */
+export function scheduleToStaff(shifts: ScheduleShift[], date: string, openHour = 11, length = 11): Staff[] {
+  const wk = weekStartOf(date, 1);
+  const before = new Map<string, number>();
+  for (const s of shifts) if (s.date >= wk && s.date < date) before.set(s.employeeKey, (before.get(s.employeeKey) ?? 0) + paidHours(s));
   const by = new Map<string, ScheduleShift[]>();
   for (const s of shifts) if (s.date === date) by.set(s.employeeKey, [...(by.get(s.employeeKey) ?? []), s]);
   const group = (d: Department): RoleGroupId => (d === "FOH" ? "foh" : d === "BOH" ? "boh" : "mgmt");
@@ -91,11 +101,11 @@ export function scheduleToStaff(shifts: ScheduleShift[], date: string): Staff[] 
     const spans = list.map(shiftSpan);
     const startMin = Math.min(...spans.map((x) => x.startMin));
     const endMin = Math.max(...spans.map((x) => x.endMin));
-    const start = Math.min(11, Math.max(0, Math.floor(startMin / 60) - 11));
-    const end = Math.min(11, Math.max(0, Math.ceil(endMin / 60) - 11));
+    const start = Math.min(length, Math.max(0, Math.floor(startMin / 60) - openHour));
+    const end = Math.min(length, Math.max(0, Math.ceil(endMin / 60) - openHour));
     if (end <= start) continue;
     const rate = list.reduce((a, s) => a + s.hourlyRate * paidHours(s), 0) / (list.reduce((a, s) => a + paidHours(s), 0) || 1);
-    out.push({ id: key, role: `${shortName(list[0].employeeName)} (${list[0].role})`, wage: Math.round(rate * 100) / 100, start, end, group: group(list[0].department), order: DEPARTMENTS.indexOf(list[0].department) * 100 + start });
+    out.push({ id: key, role: `${shortName(list[0].employeeName)} (${list[0].role})`, wage: Math.round(rate * 100) / 100, start, end, group: group(list[0].department), weekHours: Math.round((before.get(key) ?? 0) * 100) / 100, order: DEPARTMENTS.indexOf(list[0].department) * 100 + start });
   }
   return out.sort((a, b) => a.order - b.order || a.role.localeCompare(b.role)).map(({ order, ...s }) => (void order, s));
 }
@@ -427,7 +437,8 @@ export type ScheduleDrive = { staffDrive: StaffDrive | null; drive: ForecastDriv
 /** A schedule handed over by the Schedule Builder, as the CSV it would download (so it goes through the same import). */
 export type IncomingSchedule = { key: string; csv: string; label: string };
 
-export default function Schedule({ forecasts, onDrive, incoming }: { forecasts: Forecast[] | null; onDrive: (d: ScheduleDrive | null) => void; incoming?: IncomingSchedule | null }) {
+export default function Schedule({ forecasts, onDrive, incoming, location }: { forecasts: Forecast[] | null; onDrive: (d: ScheduleDrive | null) => void; incoming?: IncomingSchedule | null; location?: LocationSettings | null }) {
+  const policy = useMemo(() => (location ? policyOf(location) : { state: "" }), [location]);
   const today = useMemo(() => localIso(), []);
   const [sampleForecasts, setSampleForecasts] = useState<Forecast[] | null>(null);
   useEffect(() => {
@@ -476,7 +487,7 @@ export default function Schedule({ forecasts, onDrive, incoming }: { forecasts: 
   const dates = useMemo(() => weekDates(weekStart), [weekStart]);
   const weekShifts = useMemo(() => shifts.filter((s) => s.date >= dates[0] && s.date <= dates[6]), [shifts, dates]);
   const summary = useMemo(() => dailySummary(weekShifts, dates), [weekShifts, dates]);
-  const overtime = useMemo(() => weeklyOvertime(weekShifts, { weekOf: weekStart }), [weekShifts, weekStart]);
+  const overtime = useMemo(() => weeklyOvertime(weekShifts, { weekOf: weekStart, policy }), [weekShifts, weekStart, policy]);
 
   const compare = useMemo(
     () =>
@@ -535,7 +546,8 @@ export default function Schedule({ forecasts, onDrive, incoming }: { forecasts: 
       onDrive(null);
       return;
     }
-    const staff = scheduleToStaff(shifts, day);
+    const span = serviceSpan(serviceOn(location?.hours ?? DEFAULT_HOURS, day)) ?? { open: 11, close: 22 };
+    const staff = scheduleToStaff(shifts, day, span.open, span.close - span.open);
     if (staff.length === 0) {
       onDrive(null);
       return;
@@ -545,10 +557,10 @@ export default function Schedule({ forecasts, onDrive, incoming }: { forecasts: 
     const shares = Array.from({ length: 11 }, (_, i) => byHour.get(11 + i) ?? 0);
     const label = isSample ? "the sample schedule" : (loaded?.fileName ?? "your schedule");
     onDrive({
-      staffDrive: { staff, key: `${isSample ? "sample" : loaded?.fileName}|${day}`, note: `${dayLong(day)} from ${label}: ${staff.length} people, ${hrs1(dayShifts.reduce((a, s) => a + paidHours(s), 0))}. Hours are rounded to the hour and clipped to the demo's 11am to 10pm window.${fc ? ` Sales follow the forecast for ${dayLong(fc.from)} (${money0(fc.total)}).` : " No forecast covers this day, so the sample night's sales are used."}` },
-      drive: fc ? { ratio: 1, shares, absoluteTotal: fc.total, note: "" } : null,
+      staffDrive: { staff, date: day, key: `${isSample ? "sample" : loaded?.fileName}|${day}|${span.open}-${span.close}`, note: `${dayLong(day)} from ${label}: ${staff.length} people, ${hrs1(dayShifts.reduce((a, s) => a + paidHours(s), 0))}. Hours are rounded to the hour and clipped to that day's hours of service (${describeDay(serviceOn(location?.hours ?? DEFAULT_HOURS, day))}).${fc ? ` Sales follow the forecast for ${dayLong(fc.from)} (${money0(fc.total)}).` : " No forecast covers this day, so the sample night's sales are used."}` },
+      drive: fc ? { ratio: 1, shares, byClock: Object.fromEntries(fc.points.map((h) => [h.hour, h.sales])), date: day, absoluteTotal: fc.total, note: "" } : null,
     });
-  }, [useInDemo, day, shifts, forecasts, dayShifts, isSample, loaded, onDrive]);
+  }, [useInDemo, day, shifts, forecasts, dayShifts, isSample, loaded, onDrive, location]);
 
   function applyUpload() {
     if (!pending || pending.parse.needsMapping || pending.parse.rows.length === 0) return;
@@ -649,7 +661,7 @@ export default function Schedule({ forecasts, onDrive, incoming }: { forecasts: 
               tone={wkPct === null ? undefined : wkPct <= targetPct + 0.02 ? "success" : wkPct <= targetPct + 0.06 ? "warning" : "danger"}
             />
             <Metric label="Hours to fix" value={compared.length ? String(overHours + underHours) : "\u2014"} detail={compared.length ? `${overHours} over-staffed, ${underHours} under-staffed, across ${compared.length} day${compared.length === 1 ? "" : "s"}` : "Needs a forecast"} tone={underHours > 0 ? "danger" : overHours > 0 ? "warning" : compared.length ? "success" : undefined} />
-            <Metric label="Overtime watch" value={otOver.length === 0 ? "None projected" : `${otOver.length} over 40h`} detail={otPremium > 0 ? `${money0(otPremium)} of overtime premium` : `${otRows.length} close to 40h`} tone={otOver.length > 0 ? "danger" : otRows.length > 0 ? "warning" : "success"} />
+            <Metric label="Overtime watch" value={otOver.length === 0 ? "None projected" : `${otOver.length} in overtime`} detail={otPremium > 0 ? `${money0(otPremium)} of overtime premium` : `${otRows.length} close to overtime`} tone={otOver.length > 0 ? "danger" : otRows.length > 0 ? "warning" : "success"} />
           </div>
 
           <div className={card}>
@@ -835,7 +847,7 @@ export default function Schedule({ forecasts, onDrive, incoming }: { forecasts: 
           <div className={card}>
             <h3 className="text-lg font-semibold">Overtime watch</h3>
             <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
-              Paid hours for the week of {monthDay(weekStart)}, against the 40-hour line. Overtime costs time-and-a-half, so a few hours trimmed here is real money.
+              Paid hours for the week of {monthDay(weekStart)}, priced by your state&apos;s overtime rules. Overtime costs time-and-a-half (double time where it applies), so a few hours trimmed here is real money.
             </p>
             {otRows.length === 0 ? (
               <p className="mt-3 text-sm text-zinc-700 dark:text-zinc-300">No one is within two hours of overtime this week.</p>
@@ -843,7 +855,7 @@ export default function Schedule({ forecasts, onDrive, incoming }: { forecasts: 
               <DataTable
                 minWidth="30rem"
                 align={["start", "start", "end", "end", "end", "end"]}
-                columns={["Person", "Role", "Scheduled", "Over 40h", "Extra cost", "Status"]}
+                columns={["Person", "Role", "Scheduled", "OT hours", "Extra cost", "Status"]}
                 rows={otRows.slice(0, 12).map((o) => [
                   shortName(o.name),
                   o.role,
@@ -854,7 +866,7 @@ export default function Schedule({ forecasts, onDrive, incoming }: { forecasts: 
                 ])}
               />
             )}
-            <p className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">Weekly 40-hour rule only (no daily or California rules). Salaried and exempt staff are not counted. Wages are treated as loaded hourly costs.</p>
+            <p className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">{ruleNote(policy)} Change the state in <a href="#restaurant-settings" className="underline">Restaurant settings</a>. Salaried and exempt staff are not counted. Wages are treated as loaded hourly costs.</p>
           </div>
 
           <div className={card}>

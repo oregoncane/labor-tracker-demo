@@ -5,12 +5,15 @@ import ScheduleBuilder from "./ScheduleBuilder";
 import SalesForecast from "./SalesForecast";
 import Integrations from "./Integrations";
 import type { Forecast } from "./lib/forecast";
+import LocationSettingsCard from "./LocationSettingsCard";
+import { useLocationSettings } from "./location-settings";
 
 export default function App() {
   const [drive, setDrive] = useState<ForecastDrive | null>(null);
   const [forecasts, setForecasts] = useState<Forecast[] | null>(null);
   const [scheduleDrive, setScheduleDrive] = useState<ScheduleDrive | null>(null);
   const [incoming, setIncoming] = useState<IncomingSchedule | null>(null);
+  const [location, setLocation] = useLocationSettings();
   // A schedule that drives the night also sets its sales (the forecast for that day), so it wins over the plain forecast toggle.
   const effectiveDrive = scheduleDrive?.staffDrive ? (scheduleDrive.drive ?? null) : drive;
   return (
@@ -56,6 +59,7 @@ export default function App() {
             Real-time sales versus projected labor for independent restaurants. Step through a dinner service, send a server home or call someone in, and watch labor cost, hours and overtime update. Everything below is interactive and uses sample data from a made-up bistro. A sales forecast built from your past sales and OpenTable or ProHost reservations feeds the projection, the schedule builder turns projected sales into recommended shifts by position, and your weekly schedule is priced against it before the week starts.
           </p>
           <p className="mt-4 flex flex-wrap gap-x-5 gap-y-1 text-sm font-medium">
+            <a href="#restaurant-settings" className="text-emerald-700 hover:underline dark:text-emerald-400">Hours &amp; overtime &darr;</a>
             <a href="#sales-forecast" className="text-emerald-700 hover:underline dark:text-emerald-400">Sales forecast &darr;</a>
             <a href="#schedule-builder" className="text-emerald-700 hover:underline dark:text-emerald-400">Schedule builder &darr;</a>
             <a href="#schedule" className="text-emerald-700 hover:underline dark:text-emerald-400">Weekly schedule &darr;</a>
@@ -63,11 +67,12 @@ export default function App() {
             <a href="#integrations" className="text-emerald-700 hover:underline dark:text-emerald-400">POS integrations &darr;</a>
           </p>
         </section>
-        <SalesForecast onDrive={setDrive} onForecasts={setForecasts} />
-        <ScheduleBuilder onSend={(csv, label) => setIncoming({ key: String(Date.now()), csv, label })} />
-        <Schedule forecasts={forecasts} onDrive={setScheduleDrive} incoming={incoming} />
+        <LocationSettingsCard settings={location} onChange={setLocation} />
+        <SalesForecast onDrive={setDrive} onForecasts={setForecasts} hours={location.hours} />
+        <ScheduleBuilder onSend={(csv, label) => setIncoming({ key: String(Date.now()), csv, label })} location={location} onLocationChange={setLocation} />
+        <Schedule forecasts={forecasts} onDrive={setScheduleDrive} incoming={incoming} location={location} />
         <div id="labor-demo" className="scroll-mt-4">
-          <LaborDemo key={scheduleDrive?.staffDrive?.key ?? "default"} drive={effectiveDrive} staffDrive={scheduleDrive?.staffDrive ?? null} />
+          <LaborDemo key={scheduleDrive?.staffDrive?.key ?? "default"} drive={effectiveDrive} staffDrive={scheduleDrive?.staffDrive ?? null} location={location} />
         </div>
         <Integrations />
       </main>

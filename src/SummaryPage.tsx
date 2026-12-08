@@ -289,7 +289,7 @@ export default function SummaryPage({ snapshot, backHref, backLabel }: { snapsho
         <section className={card} aria-labelledby="sum-labor">
           <h2 id="sum-labor" className="text-base font-semibold">Labor vs schedule</h2>
           <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-            {s.closed ? "Actual = the schedule after send-home and call-in actions." : `Actual = hours worked so far plus the plan through ${snap.closeLabel}, after actions.`} Time-and-a-half after {snap.otAfterHours ?? 8} hours.
+            {s.closed ? "Actual = the schedule after send-home and call-in actions." : `Actual = hours worked so far plus the plan through ${snap.closeLabel}, after actions.`} {snap.otRule ? `Overtime: ${snap.otRule}` : `Time-and-a-half after ${snap.otAfterHours ?? 8} hours.`}
           </p>
           <Table
             head={["Department", "Sched hrs", "Actual hrs", "Var", "Sched $", "Actual $", "Var", "OT"]}

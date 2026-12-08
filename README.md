@@ -27,6 +27,19 @@ The demo is an installable PWA (`public/manifest.webmanifest`, `public/sw.js`, i
 
 The **Send test notification** button asks for permission and shows a realistic labor alert through the service worker (`registration.showNotification`). Once permission is granted, choosing the **Slow night** scenario sends one automatic alert per scenario. This is all local to the browser; there is no push server. The full product's server-sent push is in the private food-cost-tracker repo.
 
+## Restaurant settings: hours of service and overtime by state
+
+`src/LocationSettingsCard.tsx` (with `HoursEditor.tsx`, saved in localStorage by `src/location-settings.ts`) sets:
+
+- **Hours of service** per weekday: closed days, any open/close (a close earlier than the open means after midnight), and split lunch/dinner service. The default is 11am–10pm daily, which matches the earlier demo. The sales forecast puts no sales on closed days or hours (`lib/forecast-hours.ts`), and the builder schedules nobody when you're closed, with opening and closing crews for each service window. The live shift simulation runs tonight's hours (or the next open day's).
+- **Location state** for overtime (`lib/overtime.ts`). Federal: 1.5x over 40 hrs/week is the default. California: 1.5x over 8 hrs/day, 2x over 12, and on the 7th straight workday 1.5x for the first 8 and 2x after. Alaska: 1.5x over 8 hrs/day. Nevada: 1.5x over 8 hrs/day only for people paid under 1.5x the state minimum wage (editable). Colorado: 1.5x over 12 hrs/day. Weekly overtime counts only regular hours, so no hour is counted twice. The rule drives cost, warnings and the builder (which never assigns overtime and caps shift length in daily-overtime states), and the rule in use is shown on screen and in the shift summary.
+
+## Forecast adjustments and suggested labor hours (schedule builder)
+
+After the builder learns shift trends from history, **Forecast weekly sales** is prefilled from the typical week, and the **Forecast & manual adjustments** table splits it by day and lunch/dinner (split at 4pm). Type an amount in a lunch, dinner or day cell, or a % bump for the day, and tag it (Holiday, Private party, Banquet/event and more). Adjusted cells turn amber and show the original forecast, with a × to reset each one, plus Reset all. Adjustments are saved in this browser (`lib/sales-overrides.ts`).
+
+**Suggested labor hours** (`lib/labor-budget.ts`) shows the hours for each day and the week: hours at labor % = sales × target ÷ average hourly rate, and hours at SPLH = sales ÷ SPLH target (editable; defaults to the last 4 weeks of history). The lower of the two is suggested, with which target binds. It's compared to the hours the built schedule uses, flagged over or under (within 3% or half an hour counts as on budget). Managers are counted like hourly staff by default; turn on **Managers are salaried** to leave their hours out of the hours budget and take their cost off the labor dollars first.
+
 ## Sales forecast section
 
 `src/SalesForecast.tsx` runs the same forecast engine as the private app (`src/lib/forecast.ts`, copied from `food-cost-tracker/lib`) entirely in the browser: generated sample data (3 years, about $4.2M/yr casual dining, clearly labeled), a 14-day history-vs-forecast chart, tonight's hourly forecast, the factors behind each day, a back-test, and client-side CSV upload (sales: generic/Square/Toast-style; reservations: OpenTable/ProHost/generic) with a column-mapping step and downloadable templates. Files are parsed locally and never uploaded. The "Use this forecast in the labor demo" toggle scales the sample night and its hourly shape from the forecast.

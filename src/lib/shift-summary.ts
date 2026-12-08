@@ -36,6 +36,12 @@ export type SnapshotShift = {
   onCall?: boolean;
   mgmt?: boolean;
   training?: boolean;
+  /**
+   * State overtime (lib/overtime.ts): time-and-a-half from this many hours into the shift and double time
+   * from `dtAt` (99 = never). Absent on older links: then `otAfterHours` applies, as before.
+   */
+  otAt?: number;
+  dtAt?: number;
 };
 
 export type ActionKind = "send-home" | "call-in";
@@ -75,6 +81,8 @@ export type ShiftSnapshot = {
   /** Target labor cost as a fraction, e.g. 0.3. */
   targetPct: number;
   otAfterHours?: number;
+  /** Which state overtime rule applied, in one line (shifts then carry otAt / dtAt). */
+  otRule?: string;
   /** Churrasco: show day labor excluding management and training next to the all-in number. */
   dayExcludesMgmtTraining?: boolean;
   scenario?: string;
@@ -189,14 +197,20 @@ const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 export const worksAt = (s: Span, h: number) => h >= s.start && h < s.end;
 
 /** Cost of one hour of a shift: time-and-a-half once the shift already has `otAfter` hours in the day. */
-export function hourCost(s: Span & { wage: number }, h: number, otAfter = 8): number {
+/** Per-shift overtime marks (hours into the shift); see SnapshotShift.otAt. */
+export type OtMarks = { otAt?: number | null; dtAt?: number | null };
+
+/** Cost of one hour of a shift: double time from `dtAt`, time-and-a-half from `otAt` (else `otAfter`) hours in. */
+export function hourCost(s: Span & { wage: number } & OtMarks, h: number, otAfter = 8): number {
   if (!worksAt(s, h)) return 0;
-  return h - s.start >= otAfter ? s.wage * 1.5 : s.wage;
+  const k = h - s.start;
+  if (s.dtAt !== undefined && s.dtAt !== null && k >= s.dtAt) return s.wage * 2;
+  return k >= (s.otAt ?? otAfter) ? s.wage * 1.5 : s.wage;
 }
 
-export const isOtHour = (s: Span, h: number, otAfter = 8) => worksAt(s, h) && h - s.start >= otAfter;
+export const isOtHour = (s: Span & OtMarks, h: number, otAfter = 8) => worksAt(s, h) && h - s.start >= (s.otAt ?? otAfter);
 
-export function shiftCost(s: Span & { wage: number }, otAfter = 8, from = 0, to = Infinity): number {
+export function shiftCost(s: Span & { wage: number } & OtMarks, otAfter = 8, from = 0, to = Infinity): number {
   let c = 0;
   for (let h = Math.max(s.start, from); h < Math.min(s.end, to); h++) c += hourCost(s, h, otAfter);
   return c;
@@ -237,8 +251,9 @@ export function buildShiftSummary(snap: ShiftSnapshot): ShiftSummary {
   const closed = now >= n;
   const ot = snap.otAfterHours ?? 8;
   const spans = replayActions(snap.shifts, snap.actions, n);
-  const sched = (s: SnapshotShift): Span & { wage: number } => ({ start: s.start, end: s.end, wage: s.wage });
-  const actual = (s: SnapshotShift): Span & { wage: number } => ({ ...spans[s.id], wage: s.wage });
+  const marks = (s: SnapshotShift): OtMarks => ({ ...(s.otAt !== undefined ? { otAt: s.otAt } : {}), ...(s.dtAt !== undefined ? { dtAt: s.dtAt } : {}) });
+  const sched = (s: SnapshotShift): Span & { wage: number } & OtMarks => ({ start: s.start, end: s.end, wage: s.wage, ...marks(s) });
+  const actual = (s: SnapshotShift): Span & { wage: number } & OtMarks => ({ ...spans[s.id], wage: s.wage, ...marks(s) });
 
   const hours: HourRow[] = snap.hours.map((h, i) => ({
     ...h,
@@ -334,7 +349,7 @@ export function buildShiftSummary(snap: ShiftSnapshot): ShiftSummary {
       who: s.name,
       role: s.role,
       hours: shiftHours(after) - shiftHours(before),
-      dollars: round2(shiftCost({ ...after, wage: s.wage }, ot) - shiftCost({ ...before, wage: s.wage }, ot)),
+      dollars: round2(shiftCost({ ...after, wage: s.wage, ...marks(s) }, ot) - shiftCost({ ...before, wage: s.wage, ...marks(s) }, ot)),
     });
   }
 
@@ -612,6 +627,8 @@ export function sanitizeSnapshot(raw: unknown): ShiftSnapshot | null {
       ...(r.onCall === true ? { onCall: true } : {}),
       ...(r.mgmt === true ? { mgmt: true } : {}),
       ...(r.training === true ? { training: true } : {}),
+      ...(typeof r.otAt === "number" && Number.isFinite(r.otAt) && r.otAt >= 0 && r.otAt <= 99 ? { otAt: r.otAt } : {}),
+      ...(typeof r.dtAt === "number" && Number.isFinite(r.dtAt) && r.dtAt >= 0 && r.dtAt <= 99 ? { dtAt: r.dtAt } : {}),
     });
   }
   const ids = new Set(shifts.map((s) => s.id));
@@ -644,6 +661,7 @@ export function sanitizeSnapshot(raw: unknown): ShiftSnapshot | null {
     flags,
     targetPct: numb(o.targetPct, 0, 1) ?? 0.3,
     ...(numb(o.otAfterHours, 1, 24) !== null ? { otAfterHours: numb(o.otAfterHours, 1, 24)! } : {}),
+    ...(typeof o.otRule === "string" && o.otRule ? { otRule: o.otRule.slice(0, 300) } : {}),
     ...(o.dayExcludesMgmtTraining === true ? { dayExcludesMgmtTraining: true } : {}),
     ...(o.scenario ? { scenario: str(o.scenario, 40) } : {}),
     ...(typeof o.notes === "string" && o.notes ? { notes: o.notes.slice(0, 2000) } : {}),

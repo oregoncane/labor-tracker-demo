@@ -12,6 +12,7 @@
  * if its end time is at or before its start time it runs past midnight, so hours 24..47 of that business
  * date are the hours after midnight.
  */
+import { dailyCap, weekPay, type OtPolicy } from "./overtime";
 import { addDays, weekdayOf, type HourlyPoint } from "./forecast";
 
 export type Department = "FOH" | "BOH" | "MGMT";
@@ -294,6 +295,11 @@ export type OvertimeOptions = {
    */
   worked?: Record<string, number>;
   now?: { date: string; minutes: number };
+  /**
+   * Location state rules (lib/overtime.ts): daily overtime, double time and the 7th-day rule on top of
+   * weekly 40. Without it, weekly overtime over `threshold` only (the old behavior).
+   */
+  policy?: OtPolicy | null;
 };
 
 export type OvertimeRow = {
@@ -308,6 +314,8 @@ export type OvertimeRow = {
   /** Extra cost of the overtime (the 0.5x premium on the hours over the line). */
   premiumCost: number;
   status: "over" | "near" | "ok" | "exempt";
+  /** Double-time hours (California), when a state policy is given. Included in overtimeHours. */
+  doubleTimeHours?: number;
 };
 
 /** Per-employee weekly hours and projected overtime, worst first. */
@@ -334,9 +342,28 @@ export function weeklyOvertime(shifts: ScheduleShift[], opts: OvertimeOptions): 
       projected = worked + Math.max(0, ahead);
     }
     const exempt = list.every((s) => s.overtimeExempt);
-    const ot = exempt ? 0 : Math.max(0, projected - threshold);
     const wsum = sum(list.map(paidHours)) || 1;
     const avgRate = sum(list.map((s) => paidHours(s) * s.hourlyRate)) / wsum;
+    if (opts.policy && worked === null) {
+      const pay = weekPay(list.map((s) => ({ date: s.date, hours: paidHours(s) })), avgRate, opts.policy, { exempt });
+      const otH = pay.overtime + pay.double;
+      const nearDaily = !exempt && list.some((s) => { const c = dailyCap(opts.policy!, avgRate); return Number.isFinite(c) && paidHours(s) >= c - 0.5 && paidHours(s) <= c; });
+      rows.push({
+        employeeKey: key,
+        name: list[0].employeeName,
+        role: mostCommon(list.map((s) => s.role)),
+        department: list[0].department,
+        scheduledHours: round2(scheduled),
+        workedHours: null,
+        projectedHours: round2(projected),
+        overtimeHours: round2(otH),
+        premiumCost: round2(pay.premium),
+        status: exempt ? "exempt" : otH > 0 ? "over" : projected >= threshold - warn || nearDaily ? "near" : "ok",
+        doubleTimeHours: round2(pay.double),
+      });
+      continue;
+    }
+    const ot = exempt ? 0 : Math.max(0, projected - threshold);
     rows.push({
       employeeKey: key,
       name: list[0].employeeName,

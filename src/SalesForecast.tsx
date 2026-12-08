@@ -2,6 +2,8 @@
  * Sales forecast section. Runs entirely in the browser: the sample data is generated here (nothing is
  * fetched) and uploaded CSVs are parsed locally and never leave the page.
  */
+import { applyHoursToForecast } from "./lib/forecast-hours";
+import type { HoursOfService } from "./lib/hours-of-service";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { btn, btnPrimary, btnSm, card, field, Metric, Segmented, type ForecastDrive } from "./LaborDemo";
 import { toCsv } from "./lib/csv";
@@ -432,11 +434,13 @@ function UploadPanel({ pending, setPending, onApply, busy, message }: { pending:
 
 /* ---------- section ---------- */
 
-export default function SalesForecast({ onDrive, onForecasts }: { onDrive: (d: ForecastDrive | null) => void; onForecasts?: (f: Forecast[] | null) => void }) {
+export default function SalesForecast({ onDrive, onForecasts, hours }: { onDrive: (d: ForecastDrive | null) => void; onForecasts?: (f: Forecast[] | null) => void; hours?: HoursOfService | null }) {
   const today = useMemo(() => localIso(), []);
   const sample = useMemo(() => generateSampleData({ today, annualSales: 4_200_000 }), [today]);
   const [data, setData] = useState<Dataset>(() => ({ history: sample.history, reservations: sample.reservations, events: sample.events, salesSource: "sample", reservationSource: "sample" }));
-  const result = useMemo(() => compute(data, today), [data, today]);
+  const rawResult = useMemo(() => compute(data, today), [data, today]);
+  // Hours of service: closed days forecast nothing and the hourly curve is clipped to open hours.
+  const result = useMemo(() => (rawResult && hours ? { ...rawResult, forecasts: rawResult.forecasts.map((f) => applyHoursToForecast(f, hours)) } : rawResult), [rawResult, hours]);
   const [selected, setSelected] = useState<string | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -466,6 +470,8 @@ export default function SalesForecast({ onDrive, onForecasts }: { onDrive: (d: F
     onDrive({
       ratio,
       shares,
+      byClock: Object.fromEntries(tonight.hourly.map((h) => [h.hour, h.sales])),
+      date: tonight.date,
       note: `${dayLabel(tonight.date)} is forecast at ${money0(tonight.value)}, ${Math.round(Math.abs(ratio - 1) * 100) === 0 ? "in line with" : signedPct0(ratio - 1) + " versus"} a normal ${WEEKDAYS[tonight.weekday]}. The sample night is scaled by that much and follows the forecast's hourly shape.`,
     });
   }, [drive, tonight, onDrive]);

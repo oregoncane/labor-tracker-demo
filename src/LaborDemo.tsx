@@ -8,6 +8,10 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import NotificationCard from "./NotificationCard";
 import type { DemoAlert } from "./notifications";
 import { buildPeriods, shiftCost, summaryUrl, type ShiftSnapshot, type SnapshotAction, type SnapshotFlag } from "./lib/shift-summary";
+import { addDays } from "./lib/forecast";
+import { clockLabel as clockOf, DEFAULT_HOURS, describeDay, isClosedDay, openFraction, serviceOn, serviceSpan, WEEKDAY_LONG, type DayService } from "./lib/hours-of-service";
+import { multiplierAt, otStartsAt, ruleNote, stateRule, type OtPolicy } from "./lib/overtime";
+import type { LocationSettings } from "./location-settings";
 
 type Scenario = "normal" | "slow" | "rush";
 type ChartView = "hourly" | "cumulative";
@@ -15,7 +19,7 @@ type LaborUnit = "dollars" | "hours";
 export type RoleGroupId = "foh" | "boh" | "mgmt";
 type Tone = "success" | "warning" | "danger";
 type Hour = { label: string; forecast: number; actual: number };
-export type Staff = { id: string; role: string; wage: number; start: number; end: number; onCall?: boolean; group?: RoleGroupId };
+export type Staff = { id: string; role: string; wage: number; start: number; end: number; onCall?: boolean; group?: RoleGroupId; /** Paid hours already worked earlier this workweek (for weekly overtime). */ weekHours?: number };
 type AdjMap = Record<string, number>;
 type GroupTotals = { toDate: number; schedToDate: number; eod: number; schedEod: number };
 type Alert = { title: string; detail: string; meta: string; tone: Tone };
@@ -35,7 +39,19 @@ const BASE_HOURS: Hour[] = [
   { label: "9pm", forecast: 560, actual: 540 },
 ];
 
-const CLOSE = BASE_HOURS.length;
+/** The sample night by clock hour (11am-9pm above), extended so other hours of service still have a shape. */
+const BASE_CLOCK: Record<number, { forecast: number; actual: number }> = {
+  6: { forecast: 40, actual: 36 }, 7: { forecast: 70, actual: 64 }, 8: { forecast: 120, actual: 110 }, 9: { forecast: 180, actual: 165 }, 10: { forecast: 260, actual: 240 },
+  ...Object.fromEntries(BASE_HOURS.map((h, i) => [11 + i, { forecast: h.forecast, actual: h.actual }])),
+  22: { forecast: 330, actual: 310 }, 23: { forecast: 190, actual: 180 }, 24: { forecast: 100, actual: 92 }, 25: { forecast: 55, actual: 50 }, 26: { forecast: 30, actual: 27 }, 27: { forecast: 20, actual: 18 }, 28: { forecast: 15, actual: 13 }, 29: { forecast: 10, actual: 9 },
+};
+const hourLabelOf = (clockHour: number) => clockOf((clockHour % 24) * 60);
+
+const finite99 = (n: number) => (Number.isFinite(n) ? n : 99);
+const localDate = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
 
 const BASE_TOTAL = BASE_HOURS.reduce((t, h) => t + h.forecast, 0);
 
@@ -43,24 +59,47 @@ const BASE_TOTAL = BASE_HOURS.reduce((t, h) => t + h.forecast, 0);
 export type ForecastDrive = {
   ratio: number;
   shares: number[];
+  /** Forecast sales by clock hour (any hours, not just 11am-9pm). Wins over `shares` when present. */
+  byClock?: Record<number, number>;
+  /** The date the forecast is for (sets which day's hours of service the night runs). */
+  date?: string;
   note: string;
   /** When set, the night's total sales are this many dollars (ratio is ignored): used when a schedule sets the night. */
   absoluteTotal?: number;
 };
 
 /** An uploaded or sample schedule's staff for one night, plus the forecast sales for that night. */
-export type StaffDrive = { staff: Staff[]; key: string; note: string };
+export type StaffDrive = { staff: Staff[]; key: string; note: string; /** The schedule's date. */ date?: string };
 
-function applyDrive(drive: ForecastDrive | null | undefined): Hour[] {
-  if (!drive) return BASE_HOURS;
-  const total = drive.shares.reduce((a, b) => a + b, 0) || 1;
-  const nightTotal = drive.absoluteTotal ?? BASE_TOTAL * drive.ratio;
-  return BASE_HOURS.map((h, i) => {
-    const forecast = Math.round((nightTotal * drive.shares[i]) / total);
-    return { label: h.label, forecast, actual: Math.round((h.actual / h.forecast) * forecast) };
+/**
+ * The night, one row per clock hour from opening to close (hours of service). Hours between split
+ * services are kept (no sales) so the clock runs straight through. Sales follow the forecast when one
+ * drives the night, else the sample night's shape.
+ */
+function buildNight(drive: ForecastDrive | null | undefined, svc: DayService): Hour[] {
+  const span = serviceSpan(svc) ?? { open: 11, close: 22 };
+  const clocks = Array.from({ length: Math.max(1, span.close - span.open) }, (_, i) => span.open + i);
+  const base = (h: number) => BASE_CLOCK[h] ?? { forecast: 12, actual: 11 };
+  let fc: (h: number) => number = (h) => base(h).forecast;
+  if (drive?.byClock && Object.values(drive.byClock).some((v) => v > 0)) {
+    const by = drive.byClock;
+    const inNight = clocks.reduce((a, h) => a + (by[h % 24] ?? 0) * openFraction(svc, h), 0);
+    const k = drive.absoluteTotal && inNight > 0 ? drive.absoluteTotal / inNight : 1;
+    fc = (h) => (by[h % 24] ?? 0) * k;
+  } else if (drive) {
+    const total = drive.shares.reduce((a, b) => a + b, 0) || 1;
+    const nightTotal = drive.absoluteTotal ?? BASE_TOTAL * drive.ratio;
+    fc = (h) => (h >= 11 && h <= 21 ? (nightTotal * drive.shares[h - 11]) / total : base(h).forecast * drive.ratio);
+  }
+  return clocks.map((h) => {
+    const forecast = Math.round(fc(h) * openFraction(svc, h));
+    const b = base(h);
+    return { label: hourLabelOf(h), forecast, actual: Math.round((b.actual / b.forecast) * forecast) };
   });
 }
-const START_NOW = 7;
+
+/** Sample hours worked per earlier day this week (Mon-first), so weekly overtime shows up late in the week. */
+const SAMPLE_DAILY: Record<string, number> = { mgr: 9, host: 7, s1: 6, s2: 5, s3: 6, s4: 5, lc1: 8.5, lc2: 8, lc3: 5, dw: 8, s5: 6, lc4: 8 };
 
 const DEFAULT_STAFF: Staff[] = [
   { id: "mgr", role: "Manager", wage: 42, start: 0, end: 11 },
@@ -106,8 +145,6 @@ const niceCeiling = (value: number, min: number) => {
   for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * mag >= value) return m * mag;
   return 10 * mag;
 };
-const hourName = (i: number) => (i >= CLOSE ? "10pm" : BASE_HOURS[i].label);
-const shiftLabel = (s: Staff) => (s.onCall ? "On call" : BASE_HOURS[s.start].label + "\u2013" + hourName(s.end));
 const groupOf = (s: Staff): RoleGroupId => s.group ?? (s.id === "mgr" ? "mgmt" : FOH.has(s.id) ? "foh" : "boh");
 const emptyGroups = (): Record<RoleGroupId, GroupTotals> => ({
   foh: { toDate: 0, schedToDate: 0, eod: 0, schedEod: 0 },
@@ -283,7 +320,9 @@ function LineChartSvg({
   format,
   nowIndex,
   nowLabel,
+  tipLabels,
 }: {
+  tipLabels: string[];
   forecast: number[];
   labels: string[];
   actual: number[];
@@ -310,13 +349,13 @@ function LineChartSvg({
         {actual.map((v, i) =>
           Number.isNaN(v) ? null : (
             <circle key={i} cx={xAt(i)} cy={yAt(v)} r="3.5" fill="#059669">
-              <title>{`${BASE_HOURS[i].label} actual: ${format(v)}`}</title>
+              <title>{`${tipLabels[i]} actual: ${format(v)}`}</title>
             </circle>
           ),
         )}
         {forecast.map((v, i) => (
           <circle key={`f${i}`} cx={xAt(i)} cy={yAt(v)} r="6" fill="transparent">
-            <title>{`${BASE_HOURS[i].label} forecast: ${format(v)}`}</title>
+            <title>{`${tipLabels[i]} forecast: ${format(v)}`}</title>
           </circle>
         ))}
       </svg>
@@ -374,10 +413,42 @@ function ColumnChartSvg({
   );
 }
 
-export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive | null; staffDrive?: StaffDrive | null }) {
-  const HOURS = useMemo(() => applyDrive(drive), [drive]);
-  const STAFF = useMemo(() => staffDrive?.staff ?? DEFAULT_STAFF, [staffDrive]);
-  const [now, setNow] = useState(START_NOW);
+export default function LaborDemo({ drive, staffDrive, location }: { drive?: ForecastDrive | null; staffDrive?: StaffDrive | null; location?: LocationSettings | null }) {
+  // Tonight follows the hours of service for its weekday; if that day is closed, the next open day runs.
+  const policy: OtPolicy = useMemo(() => ({ state: location?.state ?? "", minWage: location?.minWage ?? null }), [location?.state, location?.minWage]);
+  const hoursSetting = location?.hours ?? DEFAULT_HOURS;
+  const askedDate = staffDrive?.date ?? drive?.date ?? localDate();
+  const night = useMemo(() => {
+    for (let i = 0; i < 7; i++) {
+      const date = addDays(askedDate, i);
+      const svc = serviceOn(hoursSetting, date);
+      if (!isClosedDay(svc)) return { date, svc, moved: i > 0 };
+    }
+    return { date: askedDate, svc: DEFAULT_HOURS[0], moved: false };
+  }, [askedDate, hoursSetting]);
+  const span = serviceSpan(night.svc) ?? { open: 11, close: 22 };
+  const HOURS = useMemo(() => buildNight(drive, night.svc), [drive, night.svc]);
+  const CLOSE = HOURS.length;
+  const closeLabel = hourLabelOf(span.close);
+  const hourName = (i: number) => (i >= CLOSE ? closeLabel : HOURS[i].label);
+  const shiftLabel = (s: Staff) => (s.onCall ? "On call" : hourName(s.start) + "\u2013" + hourName(s.end));
+  // Start the clock at 6pm when the night is open then (after lunch is in the books), else 60% through.
+  const START_NOW = span.open <= 18 && span.close > 18 ? 18 - span.open : Math.floor(CLOSE * 0.6);
+  const nightWd = (new Date(`${night.date}T12:00:00`).getDay() + 6) % 7; // Monday = 0
+  const STAFF = useMemo(() => {
+    if (staffDrive?.staff) return staffDrive.staff;
+    // The sample crew stretches or shrinks to tonight's hours (it was written for 11am-10pm, 11 hours).
+    const n = CLOSE;
+    const map = (x: number) => Math.max(0, Math.min(n, Math.round((x * n) / 11)));
+    return DEFAULT_STAFF.map((st) => ({ ...st, start: map(st.start), end: map(st.end), weekHours: Math.min(38, (SAMPLE_DAILY[st.id] ?? 6) * Math.min(5, nightWd)) }));
+  }, [staffDrive, CLOSE, nightWd]);
+  const [weekHrs, setWeekHrs] = useState<AdjMap>({});
+  const weekHoursOf = (s: Staff) => (weekHrs[s.id] !== undefined ? weekHrs[s.id] : (s.weekHours ?? 0));
+  /** Where time-and-a-half (and double time) start for this person tonight, in hours into their night. */
+  const marks = (s: Staff) => otStartsAt(policy, s.wage, { weekRegularBefore: weekHoursOf(s) });
+  const rule = stateRule(policy.state);
+  const [nowRaw, setNow] = useState(START_NOW);
+  const now = Math.min(nowRaw, CLOSE);
   const [scenario, setScenario] = useState<Scenario>("normal");
   const [target, setTarget] = useState("30");
   const [chartView, setChartView] = useState<ChartView>("hourly");
@@ -404,7 +475,7 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
     }
     return n;
   };
-  const wageAt = (s: Staff, h: number, kind: "actual" | "sched") => (hoursBefore(s, h, kind) >= 8 ? s.wage * 1.5 : s.wage);
+  const wageAt = (s: Staff, h: number, kind: "actual" | "sched") => s.wage * multiplierAt(hoursBefore(s, h, kind), marks(s));
 
   const laborAt = (h: number, kind: "actual" | "sched") =>
     STAFF.reduce((sum, s) => {
@@ -538,6 +609,7 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
   };
   const resetAll = () => {
     setNow(START_NOW);
+    setWeekHrs({});
     setScenario("normal");
     setStarts({});
     setEnds({});
@@ -603,7 +675,7 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
       let hrs = 0;
       for (let h = now; h < CLOSE; h++) {
         const before = h - now;
-        cost += before >= 8 ? candidate.wage * 1.5 : candidate.wage;
+        cost += candidate.wage * multiplierAt(before, marks(candidate));
         hrs += 1;
       }
       const newPct = projectedEodSales > 0 ? (projectedEodLabor + cost) / projectedEodSales : 0;
@@ -632,11 +704,12 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
     let firstOt = -1;
     for (let h = startOf(s); h < endOf(s); h++) {
       if (!works(s, h)) continue;
-      if (hoursBefore(s, h, "actual") >= 8) {
+      const mult = multiplierAt(hoursBefore(s, h, "actual"), marks(s));
+      if (mult > 1) {
         if (firstOt < 0) firstOt = h;
         if (h >= now) {
           otHours += 1;
-          otCost += s.wage * 0.5;
+          otCost += s.wage * (mult - 1);
         }
       }
     }
@@ -645,7 +718,7 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
     const alert: Alert = {
       title: approaching ? s.role + " approaches overtime" : s.role + " is in overtime",
       detail: approaching
-        ? s.role + " hits overtime at " + hourName(firstOt) + ". Sending them home then avoids " + savePhrase(otHours, otCost) + " at time-and-a-half."
+        ? s.role + " hits overtime at " + hourName(firstOt) + (marks(s).reason === "weekly" ? " (" + hoursLabel(weekHoursOf(s)) + " already this week)" : "") + ". Sending them home then avoids " + savePhrase(otHours, otCost) + " of overtime premium."
         : String(done) + " hours already worked, with " + savePhrase(otHours, otCost) + " of overtime left through close if they stay.",
       meta: approaching ? "At " + hourName(firstOt) : savePhrase(otHours, otCost),
       tone: "warning",
@@ -679,8 +752,8 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
 
   const SCENARIO_LABEL: Record<Scenario, string> = { normal: "Normal night", slow: "Slow night (-25%)", rush: "Rush (+30%)" };
   const openSummary = () => {
-    const d = new Date();
-    const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const d = new Date(`${night.date}T12:00:00`);
+    const date = night.date;
     const snap: ShiftSnapshot = {
       v: 1,
       kind: "restaurant",
@@ -689,7 +762,8 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
       dayLabel: d.toLocaleDateString("en-US", { weekday: "long" }),
       now,
       hours: HOURS.map((h, i) => ({ label: h.label, forecastSales: h.forecast, actualSales: i < now ? actualSales(i) : null })),
-      closeLabel: "10pm",
+      closeLabel,
+      otRule: ruleNote(policy),
       departments: ROLE_GROUPS.map((g) => ({ id: g.id, label: g.label })),
       shifts: STAFF.map((st) => ({
         id: st.id,
@@ -699,6 +773,8 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
         wage: st.wage,
         start: st.start,
         end: st.end,
+        otAt: finite99(marks(st).otAt),
+        dtAt: finite99(marks(st).dtAt),
         ...(st.onCall ? { onCall: true } : {}),
         ...(groupOf(st) === "mgmt" ? { mgmt: true } : {}),
       })),
@@ -713,8 +789,9 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
     const todayWd = (d.getDay() + 6) % 7;
     const nightForecast = HOURS.reduce((a, h) => a + h.forecast, 0);
     const working = STAFF.filter((st) => !st.onCall);
-    const mgrCost = working.filter((st) => groupOf(st) === "mgmt").reduce((a, st) => a + shiftCost(st), 0);
-    const hourlyCost = working.filter((st) => groupOf(st) !== "mgmt").reduce((a, st) => a + shiftCost(st), 0);
+    const costOf = (st: Staff) => shiftCost({ ...st, otAt: finite99(marks(st).otAt), dtAt: finite99(marks(st).dtAt) });
+    const mgrCost = working.filter((st) => groupOf(st) === "mgmt").reduce((a, st) => a + costOf(st), 0);
+    const hourlyCost = working.filter((st) => groupOf(st) !== "mgmt").reduce((a, st) => a + costOf(st), 0);
     snap.periods = buildPeriods(date, (iso, wd) => {
       const k = DOW[wd] / DOW[todayWd];
       const swing = 0.9 + ((Number(iso.slice(8, 10)) * 37) % 17) / 100;
@@ -742,7 +819,7 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
         }
       : null;
 
-  const clockLabel = now >= CLOSE ? "10pm, closed" : hourName(now);
+  const clockLabel = now >= CLOSE ? closeLabel + ", closed" : hourName(now);
   const salesDetail = now === 0 ? "Advance the clock to reveal actuals" : "vs " + money(forecastToDate) + " forecast (" + signedPct(variancePct) + ")";
   const lcTone: Tone | undefined = salesToDate > 0 ? (actualLc > targetPct ? "warning" : "success") : undefined;
   const projTone: Tone | undefined = projectedEodSales > 0 ? (projectedLc > targetPct ? "warning" : "success") : undefined;
@@ -808,6 +885,10 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
           <a href="#sales-forecast" className="font-medium underline">Change it</a>
         </div>
       )}
+      <div role="status" className="rounded-xl border border-zinc-200 bg-white px-4 py-3 text-sm text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
+        <strong className="font-semibold">{night.moved ? `Closed ${WEEKDAY_LONG[new Date(`${askedDate}T12:00:00`).getDay()]}, so this runs ${WEEKDAY_LONG[new Date(`${night.date}T12:00:00`).getDay()]}` : `Tonight (${WEEKDAY_LONG[new Date(`${night.date}T12:00:00`).getDay()]})`}:</strong> {describeDay(night.svc)} from your{" "}
+        <a href="#restaurant-settings" className="font-medium text-emerald-700 underline dark:text-emerald-400">hours of service</a>. Overtime: {rule.otAfter ? `${rule.name} daily and weekly rules` : `${policy.state ? rule.name + ", " : ""}weekly over 40`}.
+      </div>
       <nav aria-label="On this page" className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
         {toc.map(([l, id]) => (
           <a key={id} href={`#${id}`} className="text-emerald-700 hover:underline dark:text-emerald-400">
@@ -819,7 +900,7 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
       <section id="clock" className={`${card} scroll-mt-4`} aria-labelledby="clock-h">
         <h2 id="clock-h" className="text-lg font-semibold">Simulate the shift</h2>
         <p className={hint}>
-          The clock starts at 6pm at Sample Bistro, after lunch is in the books, so you can make a mid-service staffing call. Advance the hour to reveal actual sales from the sample night. Wages are loaded rates, including payroll tax.
+          The clock starts at {hourName(START_NOW)} at Sample Bistro, part way through service, so you can make a mid-service staffing call. Advance the hour to reveal actual sales from the sample night. Wages are loaded rates, including payroll tax.
         </p>
         <div className="mt-4 grid grid-cols-1 items-end gap-3 sm:grid-cols-[minmax(0,12rem)_auto_auto_auto]">
           <label className="text-sm">
@@ -828,7 +909,7 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
               {HOURS.map((h, i) => (
                 <option key={h.label} value={i}>{h.label}</option>
               ))}
-              <option value="11">10pm close</option>
+              <option value={String(CLOSE)}>{closeLabel} close</option>
             </select>
           </label>
           <button className={btnPrimary} disabled={now >= CLOSE} onClick={() => setNow((n) => Math.min(CLOSE, n + 1))}>Advance 1 hour</button>
@@ -893,6 +974,7 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
             format={(v) => money(v)}
             nowIndex={nowIndex}
             nowLabel={nowLabel}
+            tipLabels={HOURS.map((h) => h.label)}
           />
           <p className="mt-3 text-sm text-zinc-600 dark:text-zinc-400">
             The actual line stops at the last closed hour. The dashed re-forecast applies the to-date sales variance to remaining hours.
@@ -911,7 +993,7 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
           />
           <p className="mt-3 text-sm text-zinc-600 dark:text-zinc-400">
             {byDollars
-              ? "Actual labor follows send-home and call-in actions for the rest of the night. The 7pm jump is overtime on 11-hour shifts."
+              ? "Actual labor follows send-home and call-in actions for the rest of the night. A step up in an hour with the same people is overtime (" + (rule.otAfter ? "daily and weekly rules" : "weekly 40") + ")."
               : "Actual hours follow send-home and call-in actions for the rest of the night. Overtime does not add hours; it only increases the dollar view."}
           </p>
         </section>
@@ -968,12 +1050,12 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
       <section id="schedule" className={`${card} scroll-mt-4`} aria-labelledby="sched-h">
         <h2 id="sched-h" className="text-lg font-semibold">Tonight&apos;s schedule</h2>
         <p className={hint}>
-          Send someone home or call in on-call staff. Actual labor from this hour forward updates immediately, in both dollars and hours. Time-and-a-half applies after 8 hours.
+          Send someone home or call in on-call staff. Actual labor from this hour forward updates immediately, in both dollars and hours. Overtime: {ruleNote(policy)} &quot;This week&quot; is hours already worked earlier in the workweek; change it to see weekly overtime kick in.
         </p>
         <DataTable
           minWidth="38rem"
-          columns={["Role", "Wage", "Shift", "Status", "Actions"]}
-          align={["start", "end", "start", "start", "start"]}
+          columns={["Role", "Wage", "Shift", "This week", "Status", "Actions"]}
+          align={["start", "end", "start", "end", "start", "start"]}
           rows={STAFF.map((s) => {
             const onNow = now < CLOSE && works(s, now);
             const canSend = now < CLOSE && endOf(s) > now;
@@ -984,7 +1066,7 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
             if (now >= CLOSE) {
               status = wasSentHome ? { text: "Sent home", tone: "warning" as const } : startOf(s) < endOf(s) ? "Shift complete" : s.onCall ? "Not called" : "Did not work";
             } else if (onNow) {
-              status = hoursBefore(s, now, "actual") >= 8 ? { text: "On, overtime", tone: "warning" as const } : "On the floor";
+              status = multiplierAt(hoursBefore(s, now, "actual"), marks(s)) > 1 ? { text: "On, overtime", tone: "warning" as const } : "On the floor";
             } else if (s.onCall && startOf(s) >= endOf(s)) {
               status = "On call";
             } else if (wasSentHome && endOf(s) <= now) {
@@ -1005,7 +1087,19 @@ export default function LaborDemo({ drive, staffDrive }: { drive?: ForecastDrive
               ) : (
                 "\u2014"
               );
-            return [s.role, money(s.wage) + "/hr", shiftLabel(s), status, actions];
+            const wk = (
+              <input
+                type="number"
+                min="0"
+                max="80"
+                step="0.5"
+                aria-label={`${s.role} hours already this week`}
+                className="w-16 rounded-md border border-zinc-300 bg-white px-1.5 py-0.5 text-right text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                value={weekHoursOf(s)}
+                onChange={(e) => setWeekHrs((p) => ({ ...p, [s.id]: Math.max(0, Math.min(80, Number(e.target.value) || 0)) }))}
+              />
+            );
+            return [s.role, money(s.wage) + "/hr", shiftLabel(s), wk, status, actions];
           })}
         />
       </section>

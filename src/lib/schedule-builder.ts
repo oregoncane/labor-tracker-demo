@@ -36,6 +36,9 @@ import {
   type SalesRowLike,
 } from "./forecast";
 import type { LaborHistoryRow } from "./labor-history-import";
+import { isClosedDay, maskShares, serviceOn, serviceSpan, openFraction, type DayService, type HoursOfService } from "./hours-of-service";
+import { dailyCap, ruleNote, weekPay, wouldCauseOvertime, type DayHours, type OtPolicy } from "./overtime";
+import { reshapeShares, DEFAULT_SPLIT_HOUR } from "./sales-overrides";
 import {
   defaultRateForRole,
   fromMinutes,
@@ -96,6 +99,12 @@ export type Projection = {
   total?: number | null;
   /** Per-day amounts; they win over the spread total for those days (the rest of the total is spread). */
   daily?: Record<string, number> | null;
+  /**
+   * Per-day AM (lunch, before `splitHour`) / PM (dinner) amounts, e.g. after manual adjustments. The day's
+   * total becomes am + pm and its hourly curve is reshaped so each part carries its amount.
+   */
+  dayparts?: Record<string, { am: number; pm: number }> | null;
+  splitHour?: number;
 };
 
 export type BuilderSettings = {
@@ -111,6 +120,12 @@ export type BuilderSettings = {
   defaultAvgCheck: number;
   /** Minimum well-run hour samples before a learned ratio replaces the default. */
   minSamples: number;
+  /** Open/close per weekday (closed days, split lunch/dinner). null = follow the history's hourly curve. */
+  hoursOfService?: HoursOfService | null;
+  /** Location state for overtime rules (weekly 40 everywhere; daily rules in CA, AK, NV, CO). "" = federal. */
+  otState?: string;
+  /** State minimum wage (Nevada's daily overtime only applies under 1.5x of it). */
+  stateMinWage?: number | null;
 };
 
 export const DEFAULT_SETTINGS: BuilderSettings = {
@@ -123,7 +138,12 @@ export const DEFAULT_SETTINGS: BuilderSettings = {
   weekStartsOn: 1,
   defaultAvgCheck: 36,
   minSamples: 12,
+  hoursOfService: null,
+  otState: "",
+  stateMinWage: null,
 };
+
+export const otPolicyOf = (s: Pick<BuilderSettings, "otState" | "stateMinWage">): OtPolicy => ({ state: s.otState ?? "", minWage: s.stateMinWage ?? null });
 
 export type HistoryInput = {
   salesRows: SalesRowLike[];
@@ -204,6 +224,10 @@ export type BuildResult = {
   learned: LearnedHistory;
   curveSource: "history" | "default";
   warnings: string[];
+  /** Which overtime rule applied (state), in one line. */
+  overtimeRule: string;
+  /** Overtime premium included in labor $ (0 when the builder could avoid all overtime). */
+  overtimePremium: number;
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -482,7 +506,7 @@ export type SpreadResult = { days: { date: string; weekday: number; closed: bool
 const DEFAULT_WEEKDAY = [1.05, 0.72, 0.78, 0.86, 0.97, 1.3, 1.45];
 
 /** Spread a projection across days (forecast curve, holidays) and give each day its hourly shares. */
-export function spreadProjection(history: HistoryInput, projection: Projection): SpreadResult {
+export function spreadProjection(history: HistoryInput, projection: Projection, hoursOfService?: HoursOfService | null): SpreadResult {
   const warnings: string[] = [];
   const n = Math.max(1, Math.min(62, Math.round(projection.days)));
   const dates = Array.from({ length: n }, (_, i) => addDays(projection.start, i));
@@ -507,7 +531,36 @@ export function spreadProjection(history: HistoryInput, projection: Projection):
     closed = dates.map(() => false);
     shares = dates.map(() => def);
   }
-  const daily = projection.daily ?? {};
+  // Hours of service: closed days carry nothing; the hourly curve is clipped to the open windows.
+  const svc: (DayService | null)[] = dates.map((d) => (hoursOfService ? serviceOn(hoursOfService, d) : null));
+  if (hoursOfService) {
+    const totalDef = sum(Object.values(DEFAULT_HOURLY_SHAPE));
+    const def = Object.fromEntries(Object.entries(DEFAULT_HOURLY_SHAPE).map(([h, v]) => [Number(h), v / totalDef]));
+    dates.forEach((d, i) => {
+      const ds = svc[i]!;
+      if (isClosedDay(ds)) {
+        weights[i] = 0;
+        closed[i] = true;
+        shares[i] = {};
+        return;
+      }
+      if (closed[i] || weights[i] <= 0) {
+        // Open now but closed in the history: weight like the same weekday in a typical week.
+        weights[i] = (sum(weights) / Math.max(1, weights.filter((w) => w > 0).length)) * (DEFAULT_WEEKDAY[weekdayOf(d)] / (sum(DEFAULT_WEEKDAY) / 7));
+        closed[i] = false;
+      }
+      shares[i] = maskShares(shares[i], ds, def);
+    });
+  }
+  const daily: Record<string, number> = { ...(projection.daily ?? {}) };
+  const parts = projection.dayparts ?? {};
+  for (const [d, p] of Object.entries(parts)) if (p && Number.isFinite(p.am) && Number.isFinite(p.pm)) daily[d] = Math.max(0, p.am) + Math.max(0, p.pm);
+  dates.forEach((d, i) => {
+    if (svc[i] && isClosedDay(svc[i]!) && daily[d] !== undefined) {
+      if (daily[d] > 0) warnings.push(`${d} is closed in your hours of service, so its $${Math.round(daily[d]).toLocaleString("en-US")} was not scheduled. Open that day in Hours of service to staff it.`);
+      delete daily[d];
+    }
+  });
   const fixed = new Map<string, number>();
   for (const [d, v] of Object.entries(daily)) if (dates.includes(d) && Number.isFinite(v) && v >= 0) fixed.set(d, v);
   const sales = dates.map(() => 0);
@@ -534,9 +587,17 @@ export function spreadProjection(history: HistoryInput, projection: Projection):
   }
   return {
     days: dates.map((date, i) => {
-      const isClosed = rounded[i] <= 0 && (closed[i] || !fixed.has(date));
-      if (closed[i] && fixed.has(date) && fixed.get(date)! > 0) warnings.push(`${date} is usually closed; using your amount with the typical hourly curve.`);
-      return { date, weekday: weekdayOf(date), closed: isClosed, holiday: holidayOn(date)?.name ?? null, sales: rounded[i], shares: shares[i] };
+      const closedBySvc = !!svc[i] && isClosedDay(svc[i]!);
+      const isClosed = closedBySvc || (rounded[i] <= 0 && (closed[i] || !fixed.has(date)));
+      if (!closedBySvc && closed[i] && fixed.has(date) && fixed.get(date)! > 0) warnings.push(`${date} is usually closed; using your amount with the typical hourly curve.`);
+      let sh = shares[i];
+      const p = parts[date];
+      if (p && !isClosed && Object.keys(sh).length) sh = reshapeShares(sh, Math.max(0, p.am), Math.max(0, p.pm), projection.splitHour ?? DEFAULT_SPLIT_HOUR);
+      if (!isClosed && !Object.keys(sh).length) {
+        const totalDef = sum(Object.values(DEFAULT_HOURLY_SHAPE));
+        sh = Object.fromEntries(Object.entries(DEFAULT_HOURLY_SHAPE).map(([h, v]) => [Number(h), v / totalDef]));
+      }
+      return { date, weekday: weekdayOf(date), closed: isClosed, holiday: holidayOn(date)?.name ?? null, sales: closedBySvc ? 0 : rounded[i], shares: sh };
     }),
     curveSource,
     warnings,
@@ -560,7 +621,7 @@ const ceilSlack = (x: number, slack: number) => (x <= 0 ? 0 : Math.max(0, Math.c
  * Need per 30-minute slot for one position on one day. Slot i covers minutes [i*30, i*30+30) after midnight.
  * Applies minimums, opening/closing crews, the window, ramp-up before rises and staggered cuts.
  */
-export function slotNeed(rule: PositionRule, hourly: HourPlan[], open: number, close: number, slack: number): number[] {
+export function slotNeed(rule: PositionRule, hourly: HourPlan[], open: number, close: number, slack: number, service?: DayService | null): number[] {
   const slots = new Array(Math.ceil((close * 60 + Math.max(rule.closeTailMinutes, 0) + 120) / SLOT)).fill(0);
   const byHour = new Map(hourly.map((h) => [h.hour < 4 ? h.hour + 24 : h.hour, h]));
   const winStart = rule.window ? rule.window.start : open;
@@ -572,7 +633,7 @@ export function slotNeed(rule: PositionRule, hourly: HourPlan[], open: number, c
     const hp = byHour.get(hour);
     const drv = hp ? (rule.driver === "sales" ? hp.sales : hp.guests) : 0;
     const need = rule.ratio > 0 ? ceilSlack(drv / rule.ratio, slack) : 0;
-    const inOpen = hour >= open && hour < close;
+    const inOpen = service ? openFraction(service, hour) > 0 : hour >= open && hour < close;
     return Math.min(rule.max, Math.max(inOpen ? rule.minOpen : 0, need));
   });
   // Ramp: be there `rampMinutes` before the need rises.
@@ -587,10 +648,14 @@ export function slotNeed(rule: PositionRule, hourly: HourPlan[], open: number, c
   });
   // Opening crew before open, closing crew after close (positions without a fixed window).
   if (!rule.window) {
-    const preFrom = Math.floor((open * 60 - rule.openLeadMinutes) / SLOT);
-    for (let i = Math.max(0, preFrom); i < (open * 60) / SLOT; i++) ramped[i] = Math.max(ramped[i], rule.openingCrew);
-    const postTo = Math.ceil((close * 60 + rule.closeTailMinutes) / SLOT);
-    for (let i = (close * 60) / SLOT; i < Math.min(ramped.length, postTo); i++) ramped[i] = Math.max(ramped[i], rule.closingCrew);
+    // One opening and closing crew per service window (a split lunch/dinner day gets both).
+    const wins = service && !isClosedDay(service) ? service.windows.map((w) => ({ open: Math.floor(w.open / 60), close: Math.ceil(w.close / 60) })) : [{ open, close }];
+    for (const w of wins) {
+      const preFrom = Math.floor((w.open * 60 - rule.openLeadMinutes) / SLOT);
+      for (let i = Math.max(0, preFrom); i < (w.open * 60) / SLOT; i++) ramped[i] = Math.max(ramped[i], rule.openingCrew);
+      const postTo = Math.ceil((w.close * 60 + rule.closeTailMinutes) / SLOT);
+      for (let i = (w.close * 60) / SLOT; i < Math.min(ramped.length, postTo); i++) ramped[i] = Math.max(ramped[i], rule.closingCrew);
+    }
   }
   // Staggered cuts: never drop more than `cutsPerHalfHour` per slot.
   const cut = Math.max(1, Math.round(rule.cutsPerHalfHour));
@@ -673,6 +738,8 @@ export function assignShifts(shifts: BuiltShift[], rules: PositionRule[], settin
   const lastEnd = new Map<string, number>(); // absolute minutes
   const workedDay = new Set<string>();
   const placeholders = new Map<string, Assignee[]>();
+  const policy = otPolicyOf(settings);
+  const daysWeek = new Map<string, DayHours[]>();
   const sorted = [...shifts].sort((a, b) => a.date.localeCompare(b.date) || a.startMin - b.startMin || a.position.localeCompare(b.position));
   const out: BuiltShift[] = [];
   const fits = (a: Assignee, s: BuiltShift, wk: string) => {
@@ -681,12 +748,16 @@ export function assignShifts(shifts: BuiltShift[], rules: PositionRule[], settin
     const prev = lastEnd.get(a.key);
     if (prev !== undefined && abs - prev < settings.minRestHours * 60) return false;
     if (!a.exempt && (hoursWeek.get(`${a.key}|${wk}`) ?? 0) + s.paidHours > settings.overtimeHours + 1e-9) return false;
+    // State rules: no daily overtime, double time or California 7th-day premium either.
+    const rate = a.placeholder ? s.hourlyRate : a.rate;
+    if (!a.exempt && wouldCauseOvertime(daysWeek.get(`${a.key}|${wk}`) ?? [], { date: s.date, hours: s.paidHours }, rate, policy)) return false;
     return true;
   };
   const take = (a: Assignee, s: BuiltShift, wk: string) => {
     workedDay.add(`${a.key}|${s.date}`);
     lastEnd.set(a.key, Math.max(lastEnd.get(a.key) ?? -Infinity, dayIndex(s.date) * 1440 + s.endMin));
     hoursWeek.set(`${a.key}|${wk}`, (hoursWeek.get(`${a.key}|${wk}`) ?? 0) + s.paidHours);
+    daysWeek.set(`${a.key}|${wk}`, [...(daysWeek.get(`${a.key}|${wk}`) ?? []), { date: s.date, hours: s.paidHours }]);
     const rate = a.placeholder ? s.hourlyRate : a.rate;
     out.push({ ...s, employeeName: a.name, employeeId: a.id, placeholder: a.placeholder, hourlyRate: rate, cost: round2(rate * s.paidHours) });
   };
@@ -730,15 +801,26 @@ export function buildSchedule(input: BuildInput): BuildResult {
   const warnings: string[] = [];
   const learnedR = learnRules(input.history, settings, input.roleDefaults);
   warnings.push(...learnedR.warnings);
-  const rules = applyOverrides(learnedR.rules, input.overrides);
-  const spread = spreadProjection(input.history, input.projection);
+  const policy = otPolicyOf(settings);
+  const svcHours = settings.hoursOfService ?? null;
+  // Daily overtime states: cap shift length so a shift never runs into daily overtime (paid hours <= cap).
+  const rules = applyOverrides(learnedR.rules, input.overrides).map((r) => {
+    const cap = dailyCap(policy, r.hourlyRate);
+    if (!Number.isFinite(cap)) return r;
+    const span = cap + (cap >= settings.breakAfterHours ? settings.breakMinutes / 60 : 0);
+    if (r.maxShiftHours <= span) return r;
+    warnings.push(`Shifts capped at ${span}h (${cap}h paid) so no one hits daily overtime in ${policy.state}.`);
+    return { ...r, maxShiftHours: span, minShiftHours: Math.min(r.minShiftHours, span) };
+  });
+  const spread = spreadProjection(input.history, input.projection, svcHours);
   warnings.push(...spread.warnings);
   const check = learnedR.learned.avgCheck;
 
   const rawShifts: BuiltShift[] = [];
   const dayMeta: Omit<DayResult, "scheduled" | "laborHours" | "laborCost" | "laborPct" | "splh" | "byDepartment" | "status">[] = [];
   for (const d of spread.days) {
-    const hours = operatingHours(d.shares);
+    const service = svcHours ? serviceOn(svcHours, d.date) : null;
+    const hours = service ? (isClosedDay(service) ? null : serviceSpan(service)) : operatingHours(d.shares);
     const hourly: HourPlan[] = Object.entries(d.shares)
       .map(([h, sh]) => ({ hour: Number(h), sales: round2(d.sales * sh), guests: round1(guestsFor(d.sales * sh, Number(h), check)) }))
       .sort((a, b) => (a.hour < 4 ? a.hour + 24 : a.hour) - (b.hour < 4 ? b.hour + 24 : b.hour));
@@ -747,7 +829,7 @@ export function buildSchedule(input: BuildInput): BuildResult {
     if (meta.closed || !hours) continue;
     let floorCost = 0;
     for (const rule of rules) {
-      const need = slotNeed(rule, hourly, hours.open, hours.close, settings.roundingSlack);
+      const need = slotNeed(rule, hourly, hours.open, hours.close, settings.roundingSlack, service);
       const hcByHour: Record<number, number> = {};
       need.forEach((v, i) => {
         const h = Math.floor((i * SLOT) / 60);
@@ -755,7 +837,7 @@ export function buildSchedule(input: BuildInput): BuildResult {
       });
       meta.headcount[rule.position] = hcByHour;
       // Floor: the same position with no demand (minimums, crews and window only).
-      const floorNeed = slotNeed({ ...rule, ratio: rule.driver === "fixed" ? rule.ratio : Number.POSITIVE_INFINITY }, hourly.map((h) => ({ ...h, sales: 0, guests: 0 })), hours.open, hours.close, settings.roundingSlack);
+      const floorNeed = slotNeed({ ...rule, ratio: rule.driver === "fixed" ? rule.ratio : Number.POSITIVE_INFINITY }, hourly.map((h) => ({ ...h, sales: 0, guests: 0 })), hours.open, hours.close, settings.roundingSlack, service);
       floorCost += (sum(floorNeed) * SLOT * rule.hourlyRate) / 60;
       for (const r of stackShifts(need, rule.minShiftHours, rule.maxShiftHours)) {
         const startMin = r.startSlot * SLOT;
@@ -772,6 +854,28 @@ export function buildSchedule(input: BuildInput): BuildResult {
   const assigned = assignShifts(rawShifts, rules, settings, input.roster ?? [], input.roleDefaults ?? []);
   warnings.push(...assigned.warnings);
   const shifts = assigned.shifts.sort((a, b) => a.date.localeCompare(b.date) || a.department.localeCompare(b.department) || a.position.localeCompare(b.position) || a.startMin - b.startMin);
+  // Price any overtime the assignment could not avoid (overtime-exempt people never get a premium).
+  const exemptIds = new Set((input.roster ?? []).filter((e) => e.overtimeExempt).map((e) => e.id));
+  const byPersonWeek = new Map<string, BuiltShift[]>();
+  for (const s of shifts) {
+    const k = `${s.employeeId ?? s.employeeName}|${weekStartOf(s.date, settings.weekStartsOn)}`;
+    byPersonWeek.set(k, [...(byPersonWeek.get(k) ?? []), s]);
+  }
+  let overtimePremium = 0;
+  for (const list of byPersonWeek.values()) {
+    if (list[0].employeeId && exemptIds.has(list[0].employeeId)) continue;
+    const pay = weekPay(list.map((s) => ({ date: s.date, hours: s.paidHours })), list[0].hourlyRate, policy);
+    if (pay.premium <= 0) continue;
+    for (const d of pay.days) {
+      const prem = round2((d.overtime * 0.5 + d.double) * list[0].hourlyRate);
+      const sh = list.find((s) => s.date === d.date);
+      if (sh && prem > 0) {
+        sh.cost = round2(sh.cost + prem);
+        overtimePremium += prem;
+      }
+    }
+  }
+  if (overtimePremium > 0) warnings.push(`$${Math.round(overtimePremium).toLocaleString("en-US")} of overtime premium is included (${ruleNote(policy)}).`);
 
   const days: DayResult[] = dayMeta.map((m) => {
     const own = shifts.filter((s) => s.date === m.date);
@@ -829,6 +933,8 @@ export function buildSchedule(input: BuildInput): BuildResult {
     learned: learnedR.learned,
     curveSource: spread.curveSource,
     warnings: Array.from(new Set(warnings)),
+    overtimeRule: ruleNote(policy),
+    overtimePremium: round2(overtimePremium),
   };
 }
 

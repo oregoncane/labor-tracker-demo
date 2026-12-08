@@ -3,7 +3,10 @@
  * (src/lib/schedule-builder.ts, labor-history-import.ts and labor-history-sample.ts are copied from
  * food-cost-tracker/lib). History is SAMPLE data unless the visitor picks their own CSVs, which never leave the page.
  */
-import { useDeferredValue, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { budgetFromSchedule, dayBudget, defaultSplhTarget, type DayBudget } from "./lib/labor-budget";
+import { adjustedTotals, applyOverrides as applySalesOverrides, clearOverride, OVERRIDE_LABELS, sanitizeOverrides, setOverride as putOverride, splitByDaypart, type AdjustedDay, type OverrideTarget, type SalesOverride } from "./lib/sales-overrides";
+import type { LocationSettings } from "./location-settings";
 import { btn, btnPrimary, btnSm, card, DataTable, field, Metric, Segmented } from "./LaborDemo";
 import { addDays, weekdayOf, type SalesRowLike } from "./lib/forecast";
 import { generateSampleData } from "./lib/forecast-sample";
@@ -202,7 +205,48 @@ function MappingStep({ pending, onMap }: { pending: PendingFile; onMap: (field: 
 
 type Editable = "ratio" | "minOpen" | "minShiftHours" | "maxShiftHours" | "hourlyRate";
 
-export default function ScheduleBuilder({ onSend }: { onSend: (csv: string, label: string) => void }) {
+const ADJ_KEY = "labor-demo:builder-adjustments:v1";
+const loadAdj = (): SalesOverride[] => {
+  try {
+    return sanitizeOverrides(JSON.parse(localStorage.getItem(ADJ_KEY) ?? "[]"));
+  } catch {
+    return [];
+  }
+};
+
+/** One editable amount: commits on blur or Enter; amber when adjusted, with the forecast it replaced. */
+function AmountCell({ label, value, base, adjusted, onCommit, onReset }: { label: string; value: number; base: number; adjusted: boolean; onCommit: (v: number | null) => void; onReset: () => void }) {
+  return (
+    <div className="flex flex-col items-end">
+      <div className="flex items-center gap-1">
+        {adjusted && (
+          <button type="button" className="text-xs text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200" onClick={onReset} aria-label={`Reset ${label}`} title="Back to the forecast">
+            &times;
+          </button>
+        )}
+        <input
+          key={`${label}-${Math.round(value)}-${adjusted}`}
+          inputMode="decimal"
+          aria-label={label}
+          defaultValue={String(Math.round(value))}
+          className={`w-24 rounded-md border px-2 py-1 text-right text-sm tabular-nums dark:bg-zinc-950 ${adjusted ? "border-amber-400 bg-amber-50 font-semibold text-amber-900 dark:border-amber-600 dark:bg-amber-950/40 dark:text-amber-200" : "border-zinc-300 bg-white dark:border-zinc-700"}`}
+          onBlur={(e) => {
+            const t = e.target.value.replace(/[$,\s]/g, "");
+            if (t === "") return onCommit(null);
+            const n = Number(t);
+            if (Number.isFinite(n) && n >= 0 && Math.round(n) !== Math.round(value)) onCommit(n);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+          }}
+        />
+      </div>
+      {adjusted && <span className="mt-0.5 text-[11px] text-zinc-500">forecast {money0(base)}</span>}
+    </div>
+  );
+}
+
+export default function ScheduleBuilder({ onSend, location, onLocationChange }: { onSend: (csv: string, label: string) => void; location?: LocationSettings | null; onLocationChange?: (s: LocationSettings) => void }) {
   const today = useMemo(() => localIso(), []);
   // Same seed and size as the Sales forecast section's sample, so the two sections tell one story.
   const sample = useMemo(() => {
@@ -221,9 +265,16 @@ export default function ScheduleBuilder({ onSend }: { onSend: (csv: string, labe
 
   const [period, setPeriod] = useState<"week" | "month">("week");
   const [start, setStart] = useState(() => nextMonday(today));
-  const [mode, setMode] = useState<"total" | "daily">("total");
   const [totalText, setTotalText] = useState<string | null>(null);
-  const [daily, setDaily] = useState<Record<string, string>>({});
+  // Manual adjustments by day and lunch/dinner (holidays, private parties, banquets). Saved in this browser.
+  const [adj, setAdj] = useState<SalesOverride[]>(loadAdj);
+  useEffect(() => {
+    try {
+      localStorage.setItem(ADJ_KEY, JSON.stringify(adj));
+    } catch {
+      /* not persisted */
+    }
+  }, [adj]);
   const [targetText, setTargetText] = useState("27");
   const [overrides, setOverrides] = useState<Record<string, Partial<Record<Editable, string>>>>({});
   const [pickedDay, setPickedDay] = useState<string | null>(null);
@@ -260,39 +311,101 @@ export default function ScheduleBuilder({ onSend }: { onSend: (csv: string, labe
     [overrides],
   );
 
-  const dailyAmounts = useMemo(() => {
-    const out: Record<string, number> = {};
-    for (const d of dates) {
-      const v = Number((daily[d] ?? "").replace(/[$,\s]/g, ""));
-      if (daily[d] !== undefined && daily[d] !== "" && Number.isFinite(v) && v >= 0) out[d] = v;
-    }
-    return out;
-  }, [daily, dates]);
+  const hoursOfService = location?.hours ?? null;
+  const otState = location?.state ?? "";
+  const stateMinWage = location?.minWage ?? null;
 
-  const inputs = useDeferredValue({ history, start, days, total, mode, dailyAmounts, target, ruleOverrides });
+  // The forecast for the period: the week (or month) total spread by weekday, season, holidays and your hours of service.
+  const baseDays: AdjustedDay[] = useMemo(() => {
+    if (!ISO.test(start)) return [];
+    const sp = spreadProjection(history, { start, days, total }, hoursOfService);
+    return applySalesOverrides(
+      sp.days.map((d) => ({ date: d.date, closed: d.closed, ...splitByDaypart(d.shares, d.sales) })),
+      [],
+    );
+  }, [history, start, days, total, hoursOfService]);
+  const holidayOf = useMemo(() => {
+    const sp = ISO.test(start) ? spreadProjection(history, { start, days, total: 1 }, hoursOfService) : null;
+    return new Map((sp?.days ?? []).map((d) => [d.date, d.holiday]));
+  }, [history, start, days, hoursOfService]);
+  const adjDays = useMemo(() => applySalesOverrides(baseDays.map((d) => ({ date: d.date, am: d.base.am, pm: d.base.pm, closed: d.closed })), adj), [baseDays, adj]);
+  const adjTotals = adjustedTotals(adjDays);
+  const commit = (date: string, part: OverrideTarget, mode: "amount" | "pct", v: number | null) =>
+    setAdj((list) => {
+      const label = list.find((o) => o.date === date)?.label;
+      return v === null ? clearOverride(list, date, part) : putOverride(list, { date, part, mode, value: v, ...(label ? { label } : {}) });
+    });
+  const setLabel = (date: string, label: string) =>
+    setAdj((list) => {
+      const mine = list.filter((o) => o.date === date);
+      if (!mine.length) return label ? putOverride(list, { date, part: "day", mode: "pct", value: 0, label }) : list;
+      return list.map((o) => (o.date === date ? { ...o, ...(label ? { label } : { label: undefined }) } : o)).map((o) => (o.label ? o : (({ label: _l, ...rest }) => (void _l, rest))(o)));
+    });
+
+  const dayparts = useMemo(() => Object.fromEntries(adjDays.map((d) => [d.date, { am: d.am, pm: d.pm }])), [adjDays]);
+  const inputs = useDeferredValue({ history, start, days, total, dayparts, target, ruleOverrides, hoursOfService, otState, stateMinWage });
   const result = useMemo(() => {
     if (!ISO.test(inputs.start)) return null;
-    const projection = inputs.mode === "total" ? { start: inputs.start, days: inputs.days, total: inputs.total } : { start: inputs.start, days: inputs.days, daily: inputs.dailyAmounts };
-    if (inputs.mode === "daily" && !Object.keys(inputs.dailyAmounts).length) return null;
-    return buildSchedule({ history: inputs.history, projection, settings: { targetLaborPct: inputs.target }, overrides: inputs.ruleOverrides });
+    const projection = { start: inputs.start, days: inputs.days, total: inputs.total, dayparts: inputs.dayparts };
+    return buildSchedule({ history: inputs.history, projection, settings: { targetLaborPct: inputs.target, hoursOfService: inputs.hoursOfService, otState: inputs.otState, stateMinWage: inputs.stateMinWage }, overrides: inputs.ruleOverrides });
   }, [inputs]);
+
+  // Sales per labor hour target: yours if set, else what the last 4 weeks of history ran (rounded to $5).
+  const historySplh = useMemo(() => {
+    const laborBy = new Map<string, number>();
+    for (const r of labor.rows) laborBy.set(r.date, (laborBy.get(r.date) ?? 0) + r.hours);
+    const salesBy = new Map<string, number>();
+    for (const r of sales.rows) if (r.hour === -1 && r.daypart === "") salesBy.set(r.date, r.netSales);
+    if (!salesBy.size) for (const r of sales.rows) salesBy.set(r.date, (salesBy.get(r.date) ?? 0) + r.netSales);
+    const both = [...laborBy.keys()].filter((d) => salesBy.has(d)).sort().slice(-28);
+    return defaultSplhTarget(both.reduce((a, d) => a + salesBy.get(d)!, 0), both.reduce((a, d) => a + laborBy.get(d)!, 0), 60);
+  }, [labor.rows, sales.rows]);
+  const splhTarget = location?.splhTarget ?? historySplh;
+  const salaried = location?.salariedManagers ?? false;
+  const budget = useMemo(() => (result ? budgetFromSchedule(result.days, result.shifts, { laborPct: target, splh: splhTarget, salariedManagers: salaried, label: dayShort }) : null), [result, target, splhTarget, salaried]);
+  // Lunch / dinner split of the budget: sales by daypart, scheduled hours by when they fall (before / after 4pm).
+  const partBudgets = useMemo(() => {
+    if (!result || !budget) return new Map<string, { am: DayBudget; pm: DayBudget }>();
+    const out = new Map<string, { am: DayBudget; pm: DayBudget }>();
+    for (const d of result.days) {
+      if (d.closed) continue;
+      const amSales = d.hourly.filter((h) => h.hour >= 4 && h.hour < 16).reduce((a, h) => a + h.sales, 0);
+      const pmSales = d.sales - amSales;
+      let amH = 0;
+      let pmH = 0;
+      let amMg = 0;
+      let pmMg = 0;
+      for (const sh of result.shifts) {
+        if (sh.date !== d.date) continue;
+        const span = sh.endMin - sh.startMin;
+        if (span <= 0) continue;
+        const amPart = Math.max(0, Math.min(sh.endMin, 960) - sh.startMin) / span;
+        const isMg = sh.department === "MGMT";
+        if (salaried && isMg) {
+          amMg += sh.cost * amPart;
+          pmMg += sh.cost * (1 - amPart);
+          continue;
+        }
+        amH += sh.paidHours * amPart;
+        pmH += sh.paidHours * (1 - amPart);
+      }
+      const t = { laborPct: target, splh: splhTarget };
+      out.set(d.date, {
+        am: dayBudget({ label: "Lunch", sales: amSales, rate: budget.rate, fixedCost: amMg, scheduled: amH, closed: amSales <= 0 }, t),
+        pm: dayBudget({ label: "Dinner", sales: pmSales, rate: budget.rate, fixedCost: pmMg, scheduled: pmH, closed: pmSales <= 0 }, t),
+      });
+    }
+    return out;
+  }, [result, budget, target, splhTarget, salaried]);
 
   const openDays = result?.days.filter((d) => !d.closed) ?? [];
   const day = result?.days.find((d) => d.date === pickedDay) ?? openDays.find((d) => d.weekday === 6) ?? openDays[0] ?? result?.days[0] ?? null;
   const dayShifts = useMemo(() => (result && day ? result.shifts.filter((s) => s.date === day.date) : []), [result, day]);
 
-  function switchToDaily() {
-    // Pre-fill each day with the current spread so editing one day is easy.
-    const s = spreadProjection(history, { start, days, total });
-    setDaily(Object.fromEntries(s.days.map((d) => [d.date, String(Math.round(d.sales))])));
-    setMode("daily");
-  }
   function setPeriodTo(p: "week" | "month") {
     setPeriod(p);
     setStart(p === "week" ? nextMonday(today) : firstOfNextMonth(today));
     setTotalText(null);
-    setDaily({});
-    setMode("total");
     setPickedDay(null);
   }
   const setOverride = (position: string, key: Editable, value: string) => setOverrides((o) => ({ ...o, [position]: { ...(o[position] ?? {}), [key]: value } }));
@@ -420,33 +533,103 @@ export default function ScheduleBuilder({ onSend }: { onSend: (csv: string, labe
           </div>
           <label className="block">
             <span className="mb-1 block text-sm text-zinc-600 dark:text-zinc-400">Starts</span>
-            <input type="date" className={field} value={start} onChange={(e) => { if (ISO.test(e.target.value)) { setStart(e.target.value); setDaily({}); setPickedDay(null); } }} />
+            <input type="date" className={field} value={start} onChange={(e) => { if (ISO.test(e.target.value)) { setStart(e.target.value); setPickedDay(null); } }} />
           </label>
-          <div>
-            <div className="mb-1 text-sm text-zinc-600 dark:text-zinc-400">Projected sales</div>
-            <Segmented label="Projection" value={mode} onChange={(m) => (m === "daily" ? switchToDaily() : setMode("total"))} options={[{ value: "total", label: "Total" }, { value: "daily", label: "Per day" }]} />
-          </div>
+          <label className="block">
+            <span className="mb-1 block text-sm text-zinc-600 dark:text-zinc-400">Forecast {period === "week" ? "weekly" : `${days}-day`} sales</span>
+            <input inputMode="decimal" className={field} value={totalText ?? String(typical)} onChange={(e) => setTotalText(e.target.value)} aria-label="Projected sales total" />
+          </label>
           <label className="block">
             <span className="mb-1 block text-sm text-zinc-600 dark:text-zinc-400">Labor % target</span>
             <input inputMode="decimal" className={field} value={targetText} onChange={(e) => setTargetText(e.target.value)} aria-label="Labor percent target" />
           </label>
         </div>
-        {mode === "total" ? (
-          <label className="mt-4 block max-w-sm">
-            <span className="mb-1 block text-sm text-zinc-600 dark:text-zinc-400">{period === "week" ? "Week" : `${days}-day`} total (net sales)</span>
-            <input inputMode="decimal" className={field} value={totalText ?? String(typical)} onChange={(e) => setTotalText(e.target.value)} aria-label="Projected sales total" />
-            <span className="mt-1 block text-xs text-zinc-500">Spread across days by the forecast (weekday pattern, season, holidays) and across hours by your hourly curve. Default: the last 4 weeks&apos; pace.</span>
-          </label>
-        ) : (
-          <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
-            {dates.map((d) => (
-              <label key={d} className="block">
-                <span className="mb-0.5 block text-xs text-zinc-500">{dayShort(d)}</span>
-                <input inputMode="decimal" className={`${field} px-2 py-1.5`} value={daily[d] ?? ""} onChange={(e) => setDaily((x) => ({ ...x, [d]: e.target.value }))} aria-label={`Projected sales ${d}`} />
-              </label>
-            ))}
+        <p className="mt-2 text-xs text-zinc-500">
+          Prefilled with the last 4 weeks&apos; pace from your history; type your own. It is spread across days by the forecast (weekday pattern, season, holidays) and your <a href="#restaurant-settings" className="underline">hours of service</a>, and across lunch and dinner by your hourly curve. Adjust any day or shift below.
+        </p>
+
+        <div className="mt-5">
+          <div className="flex flex-wrap items-end justify-between gap-2">
+            <div>
+              <h4 className="text-base font-semibold">Forecast &amp; manual adjustments</h4>
+              <p className="text-sm text-zinc-600 dark:text-zinc-400">
+                Override lunch (before 4pm), dinner or the whole day with an amount, or bump the day by a %, and say why. Adjusted cells turn amber; staffing and the hours budget follow them. Saved in this browser.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 text-sm">
+              <span className="text-zinc-600 dark:text-zinc-400">
+                Forecast {money0(adjTotals.base)}{adjTotals.adjustedCells ? <> &rarr; <strong className="text-amber-700 dark:text-amber-300">{money0(adjTotals.total)}</strong> ({adjTotals.adjustedCells} adjusted)</> : null}
+              </span>
+              <button className={btnSm} disabled={!adj.length} onClick={() => setAdj([])}>Reset all</button>
+            </div>
           </div>
-        )}
+          <div className="mt-2 overflow-x-auto">
+            <table className="w-full min-w-[46rem] text-sm" aria-label="Forecast adjustments">
+              <thead>
+                <tr className="text-left text-xs text-zinc-500">
+                  <th className="py-1 pr-2 font-medium">Day</th>
+                  <th className="py-1 pr-2 text-right font-medium">Lunch (AM)</th>
+                  <th className="py-1 pr-2 text-right font-medium">Dinner (PM)</th>
+                  <th className="py-1 pr-2 text-right font-medium">Day total</th>
+                  <th className="py-1 pr-2 text-right font-medium">Bump %</th>
+                  <th className="py-1 font-medium">Note</th>
+                </tr>
+              </thead>
+              <tbody>
+                {adjDays.map((d) => {
+                  const dayO = adj.find((o) => o.date === d.date && o.part === "day");
+                  const pctVal = dayO?.mode === "pct" ? dayO.value : null;
+                  const hol = holidayOf.get(d.date);
+                  const usualClosed = d.closed && !d.adjusted.day && !d.adjusted.AM && !d.adjusted.PM;
+                  return (
+                    <tr key={d.date} className={`border-t border-zinc-100 dark:border-zinc-800 ${d.labels.length ? "bg-amber-50/40 dark:bg-amber-950/10" : ""}`}>
+                      <td className="py-1.5 pr-2">
+                        <div className="font-medium">{dayShort(d.date)}</div>
+                        <div className="text-[11px] text-zinc-500">{usualClosed ? "Closed" : hol ?? ""}</div>
+                      </td>
+                      <td className="py-1.5 pr-2">
+                        <AmountCell label={`Lunch sales ${d.date}`} value={d.am} base={d.base.am} adjusted={d.adjusted.AM} onCommit={(v) => commit(d.date, "AM", "amount", v)} onReset={() => commit(d.date, "AM", "amount", null)} />
+                      </td>
+                      <td className="py-1.5 pr-2">
+                        <AmountCell label={`Dinner sales ${d.date}`} value={d.pm} base={d.base.pm} adjusted={d.adjusted.PM} onCommit={(v) => commit(d.date, "PM", "amount", v)} onReset={() => commit(d.date, "PM", "amount", null)} />
+                      </td>
+                      <td className="py-1.5 pr-2">
+                        <AmountCell label={`Day sales ${d.date}`} value={d.total} base={d.base.total} adjusted={d.adjusted.day && dayO?.mode === "amount"} onCommit={(v) => commit(d.date, "day", "amount", v)} onReset={() => commit(d.date, "day", "amount", null)} />
+                      </td>
+                      <td className="py-1.5 pr-2 text-right">
+                        <input
+                          key={`pct-${d.date}-${pctVal}`}
+                          inputMode="decimal"
+                          aria-label={`Bump percent ${d.date}`}
+                          placeholder="0"
+                          defaultValue={pctVal ? String(pctVal) : ""}
+                          className={`w-16 rounded-md border px-2 py-1 text-right text-sm dark:bg-zinc-950 ${pctVal ? "border-amber-400 bg-amber-50 font-semibold text-amber-900 dark:border-amber-600 dark:bg-amber-950/40 dark:text-amber-200" : "border-zinc-300 bg-white dark:border-zinc-700"}`}
+                          onBlur={(e) => {
+                            const t = e.target.value.replace(/[%\s+]/g, "");
+                            if (t === "" || Number(t) === 0) return commit(d.date, "day", "pct", dayO?.label ? 0 : null);
+                            const n = Number(t);
+                            if (Number.isFinite(n) && n >= -100 && n <= 1000) commit(d.date, "day", "pct", n);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+                          }}
+                        />
+                      </td>
+                      <td className="py-1.5">
+                        <select className={`${field} w-40 px-2 py-1`} aria-label={`Note ${d.date}`} value={d.labels[0] ?? ""} onChange={(e) => setLabel(d.date, e.target.value)}>
+                          <option value="">{d.adjusted.day || d.adjusted.AM || d.adjusted.PM ? "Adjusted (no note)" : "\u2014"}</option>
+                          {OVERRIDE_LABELS.map((l) => (
+                            <option key={l} value={l}>{l}</option>
+                          ))}
+                        </select>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
 
         <details className="mt-5">
           <summary className="cursor-pointer text-sm font-semibold">Staffing ratios and minimums (editable)</summary>
@@ -540,7 +723,7 @@ export default function ScheduleBuilder({ onSend }: { onSend: (csv: string, labe
             <div className={card}>
               <h3 className="text-lg font-semibold">Suggested shifts, {dayShort(day.date)}</h3>
               <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
-                Staggered starts and cuts, shifts between each position&apos;s minimum and maximum length, nobody over 40 hours or closing then opening. &quot;TBD&quot; slots are for you to fill (the demo has no roster); in the app they are filled from your roster by role.
+                Staggered starts and cuts, shifts between each position&apos;s minimum and maximum length, nobody into overtime or closing then opening. Overtime rule: {result.overtimeRule} &quot;TBD&quot; slots are for you to fill (the demo has no roster); in the app they are filled from your roster by role.
               </p>
               <div className="mt-2 flex flex-wrap gap-3 text-xs text-zinc-600 dark:text-zinc-400">
                 {DEPT_ORDER.map((d) => (
@@ -548,6 +731,78 @@ export default function ScheduleBuilder({ onSend }: { onSend: (csv: string, labe
                 ))}
               </div>
               <Gantt shifts={dayShifts} rules={result.rules} />
+            </div>
+          )}
+
+          {budget && (
+            <div className={card} id="hours-budget">
+              <h3 className="text-lg font-semibold">Suggested labor hours</h3>
+              <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
+                The hours each day can carry and still meet <strong>both</strong> your {pct1(target)} labor target and your sales-per-labor-hour target: hours at labor % = sales &times; {pct1(target)} &divide; {money0(budget.rate)}/hr average rate; hours at SPLH = sales &divide; SPLH target. The lower one is the budget (&quot;binds&quot;). Then it is compared with the hours the built schedule uses.
+              </p>
+              <div className="mt-3 grid gap-3 sm:grid-cols-3">
+                <label className="block text-sm">
+                  <span className="mb-1 block text-zinc-600 dark:text-zinc-400">SPLH target (sales per labor hour)</span>
+                  <input
+                    type="number"
+                    min="5"
+                    step="5"
+                    className={field}
+                    aria-label="SPLH target"
+                    value={splhTarget}
+                    onChange={(e) => location && onLocationChange?.({ ...location, splhTarget: Number(e.target.value) > 0 ? Number(e.target.value) : null })}
+                  />
+                  <span className="mt-1 block text-xs text-zinc-500">{location?.splhTarget ? <>Yours. <button className="underline" onClick={() => location && onLocationChange?.({ ...location, splhTarget: null })}>Use history ({money0(historySplh)})</button></> : <>From the last 4 weeks of history ({money0(historySplh)}).</>}</span>
+                </label>
+                <label className="flex items-start gap-2 text-sm sm:col-span-2">
+                  <input type="checkbox" className="mt-0.5 h-4 w-4 accent-emerald-600" aria-label="Managers are salaried" checked={salaried} onChange={(e) => location && onLocationChange?.({ ...location, salariedManagers: e.target.checked })} />
+                  <span>
+                    <strong>Managers are salaried</strong>
+                    <span className="block text-xs text-zinc-500">
+                      Off (default): managers are scheduled and counted like everyone else, at their hourly rate. On: manager hours are left out of the hours budget, the average rate and SPLH; their cost still counts toward labor % and comes off the labor dollars first, so the hourly team gets what is left.
+                    </span>
+                  </span>
+                </label>
+              </div>
+              <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <Metric label={`Suggested hours (${period})`} value={hrs(budget.week.suggested)} detail={`labor % binds ${budget.week.pctBoundDays} days, SPLH ${budget.week.splhBoundDays}`} />
+                <Metric label="Scheduled hours" value={hrs(budget.week.scheduled ?? 0)} detail={salaried ? "hourly staff only" : "everyone, managers included"} />
+                <Metric label="Over / under" value={`${(budget.week.variance ?? 0) > 0 ? "+" : ""}${hrs(budget.week.variance ?? 0)}`} detail={budget.week.status === "over" ? "more hours than the budget" : budget.week.status === "under" ? "room to add hours" : "on budget"} tone={budget.week.status === "over" ? "danger" : budget.week.status === "under" ? "warning" : "success"} />
+                <Metric label="Labor $ allowed" value={money0(budget.week.laborDollars)} detail={salaried ? "after manager salaries" : `${pct1(target)} of sales`} />
+              </div>
+              <DataTable
+                minWidth="900px"
+                columns={["Day", "Sales", "Hrs at labor %", "Hrs at SPLH", "Suggested", "Binds", "Scheduled", "Over / under"]}
+                align={["start", "end", "end", "end", "end", "start", "end", "end"]}
+                rows={[
+                  ...budget.days.map((b, i) => {
+                    const d = result.days[i];
+                    const parts = partBudgets.get(d.date);
+                    const tone = b.status === "over" ? ("danger" as const) : b.status === "under" ? ("warning" as const) : ("success" as const);
+                    return [
+                      <div>
+                        <div className="font-medium">{b.label}</div>
+                        {parts && (parts.am.sales > 0 || parts.pm.sales > 0) && (
+                          <div className="text-[11px] text-zinc-500">
+                            Lunch {hrs(parts.am.suggested)} (sched {hrs(parts.am.scheduled ?? 0)}) &middot; Dinner {hrs(parts.pm.suggested)} (sched {hrs(parts.pm.scheduled ?? 0)})
+                          </div>
+                        )}
+                      </div>,
+                      d.closed ? "-" : money0(b.sales),
+                      d.closed ? "-" : hrs(b.byPct),
+                      d.closed ? "-" : hrs(b.bySplh),
+                      d.closed ? "-" : <strong>{hrs(b.suggested)}</strong>,
+                      d.closed ? "Closed" : b.binding,
+                      d.closed ? "-" : hrs(b.scheduled ?? 0),
+                      b.status === "closed" ? "-" : { text: `${(b.variance ?? 0) > 0 ? "+" : ""}${hrs(b.variance ?? 0)} ${b.status === "ok" ? "on budget" : b.status}`, tone },
+                    ];
+                  }),
+                  [<strong>{period === "week" ? "Week" : "Period"}</strong>, money0(budget.week.sales), hrs(budget.week.byPct), hrs(budget.week.bySplh), <strong>{hrs(budget.week.suggested)}</strong>, budget.week.binding, hrs(budget.week.scheduled ?? 0), { text: `${(budget.week.variance ?? 0) > 0 ? "+" : ""}${hrs(budget.week.variance ?? 0)}`, tone: budget.week.status === "over" ? ("danger" as const) : budget.week.status === "under" ? ("warning" as const) : ("success" as const) }],
+                ]}
+              />
+              <p className="mt-2 text-xs text-zinc-500">
+                Over = the schedule uses more hours than both targets allow (trim or cut earlier); under = there is room in the budget (on a busy day, worth adding coverage). Within 3% (or half an hour) counts as on budget. The week is the sum of the days, so meeting each day meets the week. Lunch and dinner split the same way at 4pm.
+              </p>
             </div>
           )}
 

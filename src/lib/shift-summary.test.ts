@@ -235,3 +235,19 @@ describe("week to date and month to date", () => {
     expect(encodeSnapshot(snap).length).toBeLessThan(1600);
   });
 });
+
+describe("state overtime marks on shifts", () => {
+  it("hourCost uses otAt / dtAt when present and otAfter otherwise", () => {
+    const base = { start: 0, end: 12, wage: 20 };
+    expect(hourCost(base, 8)).toBe(30);
+    expect(hourCost({ ...base, otAt: 99, dtAt: 99 }, 10)).toBe(20);
+    expect(hourCost({ ...base, otAt: 4, dtAt: 99 }, 4)).toBe(30);
+    expect(hourCost({ ...base, otAt: 8, dtAt: 10 }, 11)).toBe(40);
+  });
+  it("sanitize keeps valid marks and the rule note", () => {
+    const snap = sanitizeSnapshot({ v: 1, kind: "restaurant", restaurant: "R", date: "2026-12-08", dayLabel: "Tuesday", now: 1, hours: [{ label: "5pm", forecastSales: 100, actualSales: 90 }], closeLabel: "6pm", departments: [{ id: "foh", label: "FOH" }], shifts: [{ id: "a", name: "A", role: "Server", dept: "foh", wage: 20, start: 0, end: 1, otAt: 4, dtAt: 99 }, { id: "b", name: "B", role: "Server", dept: "foh", wage: 20, start: 0, end: 1, otAt: -3 }], actions: [], flags: [], targetPct: 0.3, otRule: "Washington: weekly 40" });
+    expect(snap?.shifts[0]).toMatchObject({ otAt: 4, dtAt: 99 });
+    expect(snap?.shifts[1].otAt).toBeUndefined();
+    expect(snap?.otRule).toMatch(/Washington/);
+  });
+});
