@@ -7,6 +7,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { budgetFromSchedule, dayBudget, defaultSplhTarget, type DayBudget } from "./lib/labor-budget";
 import { adjustedTotals, applyOverrides as applySalesOverrides, clearOverride, OVERRIDE_LABELS, sanitizeOverrides, setOverride as putOverride, splitByDaypart, type AdjustedDay, type OverrideTarget, type SalesOverride } from "./lib/sales-overrides";
 import type { LocationSettings } from "./location-settings";
+import { RequiredShiftsEditor } from "./RequiredShiftsEditor";
 import { btn, btnPrimary, btnSm, card, DataTable, field, Metric, Segmented } from "./LaborDemo";
 import { addDays, weekdayOf, type SalesRowLike } from "./lib/forecast";
 import { generateSampleData } from "./lib/forecast-sample";
@@ -343,11 +344,12 @@ export default function ScheduleBuilder({ onSend, location, onLocationChange }: 
     });
 
   const dayparts = useMemo(() => Object.fromEntries(adjDays.map((d) => [d.date, { am: d.am, pm: d.pm }])), [adjDays]);
-  const inputs = useDeferredValue({ history, start, days, total, dayparts, target, ruleOverrides, hoursOfService, otState, stateMinWage });
+  const requiredShifts = location?.requiredShifts;
+  const inputs = useDeferredValue({ history, start, days, total, dayparts, target, ruleOverrides, hoursOfService, otState, stateMinWage, requiredShifts });
   const result = useMemo(() => {
     if (!ISO.test(inputs.start)) return null;
     const projection = { start: inputs.start, days: inputs.days, total: inputs.total, dayparts: inputs.dayparts };
-    return buildSchedule({ history: inputs.history, projection, settings: { targetLaborPct: inputs.target, hoursOfService: inputs.hoursOfService, otState: inputs.otState, stateMinWage: inputs.stateMinWage }, overrides: inputs.ruleOverrides });
+    return buildSchedule({ history: inputs.history, projection, settings: { targetLaborPct: inputs.target, hoursOfService: inputs.hoursOfService, otState: inputs.otState, stateMinWage: inputs.stateMinWage, requiredShifts: inputs.requiredShifts }, overrides: inputs.ruleOverrides });
   }, [inputs]);
 
   // Sales per labor hour target: yours if set, else what the last 4 weeks of history ran (rounded to $5).
@@ -362,7 +364,9 @@ export default function ScheduleBuilder({ onSend, location, onLocationChange }: 
   }, [labor.rows, sales.rows]);
   const splhTarget = location?.splhTarget ?? historySplh;
   const salaried = location?.salariedManagers ?? false;
-  const budget = useMemo(() => (result ? budgetFromSchedule(result.days, result.shifts, { laborPct: target, splh: splhTarget, salariedManagers: salaried, label: dayShort }) : null), [result, target, splhTarget, salaried]);
+  const productivity = location?.productivity ?? "splh";
+  const hpgTarget = location?.hoursPerGuestTarget ?? 0.6;
+  const budget = useMemo(() => (result ? budgetFromSchedule(result.days, result.shifts, { laborPct: target, splh: splhTarget, hoursPerGuest: hpgTarget, productivity, salariedManagers: salaried, label: dayShort }) : null), [result, target, splhTarget, salaried, hpgTarget, productivity]);
   // Lunch / dinner split of the budget: sales by daypart, scheduled hours by when they fall (before / after 4pm).
   const partBudgets = useMemo(() => {
     if (!result || !budget) return new Map<string, { am: DayBudget; pm: DayBudget }>();
@@ -371,6 +375,8 @@ export default function ScheduleBuilder({ onSend, location, onLocationChange }: 
       if (d.closed) continue;
       const amSales = d.hourly.filter((h) => h.hour >= 4 && h.hour < 16).reduce((a, h) => a + h.sales, 0);
       const pmSales = d.sales - amSales;
+      const amGuests = d.hourly.filter((h) => h.hour >= 4 && h.hour < 16).reduce((a, h) => a + h.guests, 0);
+      const pmGuests = Math.max(0, d.guests - amGuests);
       let amH = 0;
       let pmH = 0;
       let amMg = 0;
@@ -389,14 +395,14 @@ export default function ScheduleBuilder({ onSend, location, onLocationChange }: 
         amH += sh.paidHours * amPart;
         pmH += sh.paidHours * (1 - amPart);
       }
-      const t = { laborPct: target, splh: splhTarget };
+      const t = { laborPct: target, splh: splhTarget, hoursPerGuest: hpgTarget, productivity };
       out.set(d.date, {
-        am: dayBudget({ label: "Lunch", sales: amSales, rate: budget.rate, fixedCost: amMg, scheduled: amH, closed: amSales <= 0 }, t),
-        pm: dayBudget({ label: "Dinner", sales: pmSales, rate: budget.rate, fixedCost: pmMg, scheduled: pmH, closed: pmSales <= 0 }, t),
+        am: dayBudget({ label: "Lunch", sales: amSales, guests: amGuests, rate: budget.rate, fixedCost: amMg, scheduled: amH, closed: amSales <= 0 }, t),
+        pm: dayBudget({ label: "Dinner", sales: pmSales, guests: pmGuests, rate: budget.rate, fixedCost: pmMg, scheduled: pmH, closed: pmSales <= 0 }, t),
       });
     }
     return out;
-  }, [result, budget, target, splhTarget, salaried]);
+  }, [result, budget, target, splhTarget, salaried, hpgTarget, productivity]);
 
   const openDays = result?.days.filter((d) => !d.closed) ?? [];
   const day = result?.days.find((d) => d.date === pickedDay) ?? openDays.find((d) => d.weekday === 6) ?? openDays[0] ?? result?.days[0] ?? null;
@@ -734,6 +740,15 @@ export default function ScheduleBuilder({ onSend, location, onLocationChange }: 
             </div>
           )}
 
+          {location && onLocationChange ? (
+            <div className={card}>
+              <h3 className="text-lg font-semibold">Required shifts</h3>
+              <div className="mt-1">
+                <RequiredShiftsEditor rows={location.requiredShifts} positions={result.rules.map((r) => r.position)} onChange={(requiredShifts) => onLocationChange({ ...location, requiredShifts })} />
+              </div>
+            </div>
+          ) : null}
+
           {budget && (
             <div className={card} id="hours-budget">
               <h3 className="text-lg font-semibold">Suggested labor hours</h3>
@@ -754,6 +769,21 @@ export default function ScheduleBuilder({ onSend, location, onLocationChange }: 
                   />
                   <span className="mt-1 block text-xs text-zinc-500">{location?.splhTarget ? <>Yours. <button className="underline" onClick={() => location && onLocationChange?.({ ...location, splhTarget: null })}>Use history ({money0(historySplh)})</button></> : <>From the last 4 weeks of history ({money0(historySplh)}).</>}</span>
                 </label>
+                <label className="block text-sm">
+                  <span className="mb-1 block text-zinc-600 dark:text-zinc-400">Productivity target</span>
+                  <select aria-label="Productivity target" className={field} value={productivity} onChange={(e) => location && onLocationChange?.({ ...location, productivity: e.target.value as "splh" | "hpg" | "both" })}>
+                    <option value="splh">Sales per labor hour (SPLH)</option>
+                    <option value="hpg">Labor hours per guest</option>
+                    <option value="both">Both</option>
+                  </select>
+                </label>
+                {productivity !== "splh" ? (
+                  <label className="block text-sm">
+                    <span className="mb-1 block text-zinc-600 dark:text-zinc-400">Labor hours per guest target</span>
+                    <input type="number" min="0.05" step="0.05" className={field} aria-label="Labor hours per guest target" value={hpgTarget} onChange={(e) => location && onLocationChange?.({ ...location, hoursPerGuestTarget: Number(e.target.value) > 0 ? Number(e.target.value) : null })} />
+                    <span className="mt-1 block text-xs text-zinc-500">Hours = forecast guests (covers) &times; {hpgTarget}.{budget && budget.week.guests > 0 ? <> At this period&rsquo;s average check of {money0(budget.week.sales / budget.week.guests)}, about {money0(budget.week.sales / budget.week.guests / hpgTarget)} SPLH.</> : null}</span>
+                  </label>
+                ) : null}
                 <label className="flex items-start gap-2 text-sm sm:col-span-2">
                   <input type="checkbox" className="mt-0.5 h-4 w-4 accent-emerald-600" aria-label="Managers are salaried" checked={salaried} onChange={(e) => location && onLocationChange?.({ ...location, salariedManagers: e.target.checked })} />
                   <span>
@@ -772,8 +802,8 @@ export default function ScheduleBuilder({ onSend, location, onLocationChange }: 
               </div>
               <DataTable
                 minWidth="900px"
-                columns={["Day", "Sales", "Hrs at labor %", "Hrs at SPLH", "Suggested", "Binds", "Scheduled", "Over / under"]}
-                align={["start", "end", "end", "end", "end", "start", "end", "end"]}
+                columns={["Day", "Sales", "Hrs at labor %", ...(productivity !== "hpg" ? ["Hrs at SPLH"] : []), ...(productivity !== "splh" ? ["Hrs at hrs/guest"] : []), "Suggested", "Binds", "Scheduled", "Over / under"]}
+                align={["start", "end", "end", "end", "end", "end", "start", "end", "end"].slice(0, 6 + (productivity === "both" ? 1 : 0)) as ("start" | "end")[]}
                 rows={[
                   ...budget.days.map((b, i) => {
                     const d = result.days[i];
@@ -790,14 +820,15 @@ export default function ScheduleBuilder({ onSend, location, onLocationChange }: 
                       </div>,
                       d.closed ? "-" : money0(b.sales),
                       d.closed ? "-" : hrs(b.byPct),
-                      d.closed ? "-" : hrs(b.bySplh),
+                      ...(productivity !== "hpg" ? [d.closed ? "-" : hrs(b.bySplh)] : []),
+                      ...(productivity !== "splh" ? [d.closed || b.byHpg === null ? "-" : hrs(b.byHpg)] : []),
                       d.closed ? "-" : <strong>{hrs(b.suggested)}</strong>,
                       d.closed ? "Closed" : b.binding,
                       d.closed ? "-" : hrs(b.scheduled ?? 0),
                       b.status === "closed" ? "-" : { text: `${(b.variance ?? 0) > 0 ? "+" : ""}${hrs(b.variance ?? 0)} ${b.status === "ok" ? "on budget" : b.status}`, tone },
                     ];
                   }),
-                  [<strong>{period === "week" ? "Week" : "Period"}</strong>, money0(budget.week.sales), hrs(budget.week.byPct), hrs(budget.week.bySplh), <strong>{hrs(budget.week.suggested)}</strong>, budget.week.binding, hrs(budget.week.scheduled ?? 0), { text: `${(budget.week.variance ?? 0) > 0 ? "+" : ""}${hrs(budget.week.variance ?? 0)}`, tone: budget.week.status === "over" ? ("danger" as const) : budget.week.status === "under" ? ("warning" as const) : ("success" as const) }],
+                  [<strong>{period === "week" ? "Week" : "Period"}</strong>, money0(budget.week.sales), hrs(budget.week.byPct), ...(productivity !== "hpg" ? [hrs(budget.week.bySplh)] : []), ...(productivity !== "splh" ? [budget.week.byHpg === null ? "-" : hrs(budget.week.byHpg)] : []), <strong>{hrs(budget.week.suggested)}</strong>, budget.week.binding, hrs(budget.week.scheduled ?? 0), { text: `${(budget.week.variance ?? 0) > 0 ? "+" : ""}${hrs(budget.week.variance ?? 0)}`, tone: budget.week.status === "over" ? ("danger" as const) : budget.week.status === "under" ? ("warning" as const) : ("success" as const) }],
                 ]}
               />
               <p className="mt-2 text-xs text-zinc-500">

@@ -56,17 +56,17 @@ export function HoursEditor({ hours, onChange, presets, windowLabels = ["Open", 
                   </td>
                   <td className="py-1.5 pr-2">
                     <span className="flex items-center gap-1">
-                      <input type="time" step={1800} className={inputCls} aria-label={`${WEEKDAY_LONG[i]} opens`} disabled={closed} value={time(d.windows[0].open)} onChange={(e) => setTime(i, 0, "open", e.target.value)} />
+                      <input type="time" step={900} className={inputCls} aria-label={`${WEEKDAY_LONG[i]} opens`} disabled={closed} value={time(d.windows[0].open)} onChange={(e) => setTime(i, 0, "open", e.target.value)} />
                       <span className="text-zinc-400">to</span>
-                      <input type="time" step={1800} className={inputCls} aria-label={`${WEEKDAY_LONG[i]} closes`} disabled={closed} value={time(d.windows[0].close)} onChange={(e) => setTime(i, 0, "close", e.target.value)} />
+                      <input type="time" step={900} className={inputCls} aria-label={`${WEEKDAY_LONG[i]} closes`} disabled={closed} value={time(d.windows[0].close)} onChange={(e) => setTime(i, 0, "close", e.target.value)} />
                     </span>
                   </td>
                   <td className="py-1.5 pr-2">
                     {w2 ? (
                       <span className="flex items-center gap-1">
-                        <input type="time" step={1800} className={inputCls} aria-label={`${WEEKDAY_LONG[i]} second service opens`} disabled={closed} value={time(w2.open)} onChange={(e) => setTime(i, 1, "open", e.target.value)} />
+                        <input type="time" step={900} className={inputCls} aria-label={`${WEEKDAY_LONG[i]} second service opens`} disabled={closed} value={time(w2.open)} onChange={(e) => setTime(i, 1, "open", e.target.value)} />
                         <span className="text-zinc-400">to</span>
-                        <input type="time" step={1800} className={inputCls} aria-label={`${WEEKDAY_LONG[i]} second service closes`} disabled={closed} value={time(w2.close)} onChange={(e) => setTime(i, 1, "close", e.target.value)} />
+                        <input type="time" step={900} className={inputCls} aria-label={`${WEEKDAY_LONG[i]} second service closes`} disabled={closed} value={time(w2.close)} onChange={(e) => setTime(i, 1, "close", e.target.value)} />
                         <button type="button" className="ml-1 text-xs text-zinc-500 hover:underline" disabled={closed} onClick={() => setDay(i, { ...d, windows: [d.windows[0]] })} aria-label={`Remove ${WEEKDAY_LONG[i]} second service`}>remove</button>
                       </span>
                     ) : (

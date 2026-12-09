@@ -36,7 +36,7 @@ import {
   type SalesRowLike,
 } from "./forecast";
 import type { LaborHistoryRow } from "./labor-history-import";
-import { isClosedDay, maskShares, serviceOn, serviceSpan, openFraction, type DayService, type HoursOfService } from "./hours-of-service";
+import { isClosedDay, maskShares, serviceOn, serviceSpan, type DayService, type HoursOfService } from "./hours-of-service";
 import { dailyCap, ruleNote, weekPay, wouldCauseOvertime, type DayHours, type OtPolicy } from "./overtime";
 import { reshapeShares, DEFAULT_SPLIT_HOUR } from "./sales-overrides";
 import {
@@ -126,7 +126,11 @@ export type BuilderSettings = {
   otState?: string;
   /** State minimum wage (Nevada's daily overtime only applies under 1.5x of it). */
   stateMinWage?: number | null;
+  /** Fixed shifts always added to the built schedule (weekdays Sunday first). */
+  requiredShifts?: RequiredShift[];
 };
+
+export type RequiredShift = { id: string; position: string; days: boolean[]; /** minutes after midnight */ start: number; end: number };
 
 export const DEFAULT_SETTINGS: BuilderSettings = {
   targetLaborPct: 0.28,
@@ -178,6 +182,8 @@ export type BuiltShift = {
   employeeName: string;
   employeeId: string | null;
   placeholder: boolean;
+  /** A required (fixed) shift from the location settings. */
+  required?: boolean;
 };
 
 export type DayResult = {
@@ -622,7 +628,18 @@ const ceilSlack = (x: number, slack: number) => (x <= 0 ? 0 : Math.max(0, Math.c
  * Applies minimums, opening/closing crews, the window, ramp-up before rises and staggered cuts.
  */
 export function slotNeed(rule: PositionRule, hourly: HourPlan[], open: number, close: number, slack: number, service?: DayService | null): number[] {
-  const slots = new Array(Math.ceil((close * 60 + Math.max(rule.closeTailMinutes, 0) + 120) / SLOT)).fill(0);
+  const svcWins = service && !isClosedDay(service) ? service.windows : null;
+  /** Fraction of slot i (minutes [i*SLOT, (i+1)*SLOT)) that is open for service. */
+  const slotOpen = (i: number) => {
+    const a = i * SLOT;
+    const b = a + SLOT;
+    if (!svcWins) return Math.floor(a / 60) >= open && Math.floor(a / 60) < close ? 1 : 0;
+    let m = 0;
+    for (const w of svcWins) m += Math.max(0, Math.min(b, w.close) - Math.max(a, w.open));
+    return Math.min(1, m / SLOT);
+  };
+  const endMin = Math.max(close * 60, ...(svcWins ?? []).map((w) => w.close), 0);
+  const slots = new Array(Math.ceil((endMin + Math.max(rule.closeTailMinutes, 0) + 120) / SLOT)).fill(0);
   const byHour = new Map(hourly.map((h) => [h.hour < 4 ? h.hour + 24 : h.hour, h]));
   const winStart = rule.window ? rule.window.start : open;
   const winEnd = rule.window ? rule.window.end : close;
@@ -633,7 +650,8 @@ export function slotNeed(rule: PositionRule, hourly: HourPlan[], open: number, c
     const hp = byHour.get(hour);
     const drv = hp ? (rule.driver === "sales" ? hp.sales : hp.guests) : 0;
     const need = rule.ratio > 0 ? ceilSlack(drv / rule.ratio, slack) : 0;
-    const inOpen = service ? openFraction(service, hour) > 0 : hour >= open && hour < close;
+    const inOpen = slotOpen(i) > 0;
+    if (!inOpen && !rule.window) return 0; // the slot is closed for service (opening/closing crews are added below)
     return Math.min(rule.max, Math.max(inOpen ? rule.minOpen : 0, need));
   });
   // Ramp: be there `rampMinutes` before the need rises.
@@ -649,12 +667,15 @@ export function slotNeed(rule: PositionRule, hourly: HourPlan[], open: number, c
   // Opening crew before open, closing crew after close (positions without a fixed window).
   if (!rule.window) {
     // One opening and closing crew per service window (a split lunch/dinner day gets both).
-    const wins = service && !isClosedDay(service) ? service.windows.map((w) => ({ open: Math.floor(w.open / 60), close: Math.ceil(w.close / 60) })) : [{ open, close }];
+    // Exact open/close minutes: an 11:30 open with a 30-minute lead gets its opening crew from 11:00.
+    const wins = svcWins ? svcWins.map((w) => ({ open: w.open, close: w.close })) : [{ open: open * 60, close: close * 60 }];
     for (const w of wins) {
-      const preFrom = Math.floor((w.open * 60 - rule.openLeadMinutes) / SLOT);
-      for (let i = Math.max(0, preFrom); i < (w.open * 60) / SLOT; i++) ramped[i] = Math.max(ramped[i], rule.openingCrew);
-      const postTo = Math.ceil((w.close * 60 + rule.closeTailMinutes) / SLOT);
-      for (let i = (w.close * 60) / SLOT; i < Math.min(ramped.length, postTo); i++) ramped[i] = Math.max(ramped[i], rule.closingCrew);
+      const openSlot = Math.ceil(w.open / SLOT); // slots fully before the open
+      const closeSlot = Math.floor(w.close / SLOT); // slots fully after the close
+      const preFrom = Math.floor((w.open - rule.openLeadMinutes) / SLOT);
+      for (let i = Math.max(0, preFrom); i < openSlot; i++) ramped[i] = Math.max(ramped[i], rule.openingCrew);
+      const postTo = Math.ceil((w.close + rule.closeTailMinutes) / SLOT);
+      for (let i = closeSlot; i < Math.min(ramped.length, postTo); i++) ramped[i] = Math.max(ramped[i], rule.closingCrew);
     }
   }
   // Staggered cuts: never drop more than `cutsPerHalfHour` per slot.
@@ -849,6 +870,19 @@ export function buildSchedule(input: BuildInput): BuildResult {
       }
     }
     meta.floorPct = d.sales > 0 ? Math.round((floorCost / d.sales) * 10000) / 10000 : null;
+  }
+  // Required (fixed) shifts: always scheduled, even on a day the forecast closes (prep still happens).
+  for (const d of spread.days) {
+    const wd = weekdayOf(d.date);
+    for (const r of settings.requiredShifts ?? []) {
+      if (!r.days[wd]) continue;
+      const rule = rules.find((x) => x.position.toLowerCase() === r.position.toLowerCase());
+      const span = (r.end - r.start) / 60;
+      const br = breakFor(span, settings);
+      const paid = round2(span - br / 60);
+      const rate = rule?.hourlyRate ?? 0;
+      rawShifts.push({ date: d.date, position: rule?.position ?? r.position, department: rule?.department ?? "BOH", startMin: r.start, endMin: r.end, start: fromMinutes(r.start), end: fromMinutes(r.end % 1440), breakMinutes: br, paidHours: paid, hourlyRate: rate, cost: round2(paid * rate), employeeName: "", employeeId: null, placeholder: true, required: true });
+    }
   }
 
   const assigned = assignShifts(rawShifts, rules, settings, input.roster ?? [], input.roleDefaults ?? []);
